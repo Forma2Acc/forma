@@ -14,7 +14,7 @@ Windows builds for the Forma suite. Every artifact on this page is published by 
 ## Downloads
 
 - **Forma Code 1.5.11** — [FormaCode-Setup-1.5.11.exe](https://github.com/Forma2Acc/forma/releases/download/forma-code-v1.5.11/FormaCode-Setup-1.5.11.exe)
-- **Forma Claude 2.2.6** — [FormaClaude-2.2.6-win-x64.zip](https://forma-claude-production.up.railway.app/download)
+- **Forma Claude 2.2.6** — [FormaClaude-2.2.6-win-x64.zip](https://github.com/Forma2Acc/forma/releases/download/forma-claude-v2.2.6/FormaClaude-2.2.6-win-x64.zip)
 - **Forma 1.9.6** — [Forma-Setup-1.9.6.exe](https://github.com/Forma2Acc/forma/releases/download/v1.9.6/Forma-Setup-1.9.6.exe)
 - **Forma Launcher 1.9.6** — [Forma-Launcher-1.9.6-win64.zip](https://github.com/Forma2Acc/forma/releases/download/forma-launcher-v1.9.6/Forma-Launcher-1.9.6-win64.zip)
 
