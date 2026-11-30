@@ -32,6 +32,10 @@ const { FormaUpdater } = require('./forma-updater.cjs');
 const { createLock } = require('./forma-lock.cjs');
 const { attachNativeMenuSuppression, clearApplicationMenu } = require('./forma-ui-guard.cjs');
 
+// The API origin is pinned to production; caller- or env-supplied URLs are
+// ignored (see the warn in installFormaClaude).
+const PINNED_API_URL = 'https://forma-claude-production.up.railway.app';
+
 const CAP_ALLOWLIST = new Set([
   'windows',
   'windowState',
@@ -71,14 +75,21 @@ async function installFormaClaude(options) {
     getSessionKey,
     getAccounts,
     log = () => {},
-    apiUrl = process.env.FORMA_API_URL || 'https://forma-claude-production.up.railway.app',
+    apiUrl,
     appVersion = app?.getVersion?.() || '2.0.0',
-    publicKeyPem = process.env.FORMA_PUBLIC_KEY || null,
-    gateFile = path.join(__dirname, '..', 'renderer', 'forma-gate.html'),
+    publicKeyPem = null,
+    gateFile = fs.existsSync(path.join(__dirname, '..', 'renderer', 'forma-gate.html'))
+      ? path.join(__dirname, '..', 'renderer', 'forma-gate.html')
+      : path.join(__dirname, 'renderer', 'forma-gate.html'),
     gatePreload = path.join(__dirname, 'forma-gate-preload.cjs'),
   } = options || {};
 
   if (!app || !ipcMain || !rootDir) throw new Error('installFormaClaude needs app, ipcMain and rootDir');
+
+  // The API origin is pinned: an override via options (or the old env var) is ignored.
+  if (apiUrl && String(apiUrl).replace(/\/+$/, '') !== PINNED_API_URL) {
+    log(`[license] apiUrl override ignored; pinned to ${PINNED_API_URL}`);
+  }
 
   const startedAt = Date.now();
 
@@ -90,17 +101,9 @@ async function installFormaClaude(options) {
   const license = new FormaLicense({
     appData: app.getPath('appData'),
     safeStorage,
-    apiUrl,
+    apiUrl: PINNED_API_URL,
     appVersion,
   });
-
-  if (publicKeyPem) {
-    try {
-      license.publicKey = require('node:crypto').createPublicKey(publicKeyPem);
-    } catch {
-      log('[license] FORMA_PUBLIC_KEY is not a valid key; falling back to fetch');
-    }
-  }
 
   try {
     await license.initialize();
@@ -166,7 +169,7 @@ async function installFormaClaude(options) {
     const pem = publicKeyPem || (await readPinnedPublicKey(appRoot));
     if (pem) {
       updater = new FormaUpdater({
-        apiUrl,
+        apiUrl: PINNED_API_URL,
         currentVersion: appVersion,
         publicKeyPem: pem,
         userData: app.getPath('userData'),
@@ -194,7 +197,15 @@ async function installFormaClaude(options) {
   // ── lock ─────────────────────────────────────────────────────────────────
   let activeLock = null;
 
+  /**
+   * Show the license lock over the main window. Idempotent: the first call
+   * wins, later calls return the existing lock. The lock's WebContentsView
+   * blocks the workspace until the license is active and is removed on the
+   * 'active' change (by createLock) — or right away if access was already
+   * active when the lock was requested.
+   */
   function showLock(window, { onUnlock, onQuit } = {}) {
+    if (activeLock) return activeLock;
     activeLock = createLock({
       window,
       license,
@@ -208,13 +219,21 @@ async function installFormaClaude(options) {
         } catch {}
       },
       onQuit: () => {
+        const handler = onQuit || (() => app.quit());
         try {
-          onQuit?.();
+          handler();
         } catch {
           app.quit();
         }
       },
     });
+    if (license.snapshot().status === 'active') {
+      const timer = setTimeout(() => {
+        const snap = license.snapshot();
+        if (snap.status === 'active') activeLock?.close(snap);
+      }, 600);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
     return activeLock;
   }
 
@@ -251,7 +270,7 @@ async function installFormaClaude(options) {
   handle(CH.features, async () => features());
   handle(CH.openKey, async () => {
     const snap = license.snapshot();
-    const base = snap.gatewayUrl || `${apiUrl}/get-key`;
+    const base = snap.gatewayUrl || `${PINNED_API_URL}/get-key`;
     const url = `${base}?installation=${encodeURIComponent(license.device || '')}`;
     try {
       await shell.openExternal(url);

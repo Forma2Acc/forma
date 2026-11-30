@@ -44,6 +44,10 @@
     sessionInfo: "forma:reset:session-info",
     warp: "forma:reset:warp",
     warpRotate: "forma:reset:warp-rotate",
+    egressList: "forma:reset:egress-list",
+    egressScan: "forma:reset:egress-scan",
+    vaultList: "forma:reset:vault-list",
+    vaultUse: "forma:reset:vault-use",
     openExternal: "forma:reset:open-external",
     event: "forma:reset:event",
     agentState: "forma:agent:state",
@@ -55,6 +59,7 @@
     agentStop: "forma:agent:stop",
     agentResetShell: "forma:agent:reset-shell",
     agentSkillCreate: "forma:agent:skill-create",
+    agentSkillRead: "forma:agent:skill-read",
     agentSkillActivate: "forma:agent:skill-activate",
     agentSkillRemove: "forma:agent:skill-remove",
     agentMcpUpsert: "forma:agent:mcp-upsert",
@@ -62,7 +67,21 @@
     agentMcpRemove: "forma:agent:mcp-remove",
     agentTree: "forma:agent:tree",
     agentReadPreview: "forma:agent:read-preview",
+    agentSummaries: "forma:agent:summaries",
+    agentTurnFiles: "forma:agent:turn-files",
+    agentUndoTurn: "forma:agent:undo-turn",
+    agentClearTurnFiles: "forma:agent:clear-turn-files",
+    agentFileDiff: "forma:agent:file-diff",
     agentEvent: "forma:agent:event",
+    brainState: "forma:brain:state",
+    brainWrite: "forma:brain:write",
+    brainDelete: "forma:brain:delete",
+    brainMarkSeen: "forma:brain:mark-seen",
+    brainClear: "forma:brain:clear",
+    brainUpdated: "forma:brain:updated",
+    brainSourcesAdd: "forma:brain:sources-add",
+    brainSourcesRemove: "forma:brain:sources-remove",
+    brainSourcesRescan: "forma:brain:sources-rescan",
     licenseState: "forma:license:state",
     licenseActivate: "forma:license:activate",
     licenseRefresh: "forma:license:refresh",
@@ -85,7 +104,7 @@
         else if (req.action === "getAlias") result = await ipc.invoke(CH.localChatAliasGet, req.payload);
         else if (req.action === "setAlias") result = await ipc.invoke(CH.localChatAliasSet, req.payload);
         else if (req.action === "renameChat") result = await ipc.invoke(CH.localChatRename, req.payload);
-        else if (req.action === "deleteChat") result = await ipc.invoke(CH.localChatDelete, req.payload);
+        else if (req.action === "deleteChat" || req.action === "deleteChats") result = await ipc.invoke(CH.localChatDelete, req.payload);
         else if (req.action === "captureNow") result = await ipc.invoke(CH.archiveCapture);
         else if (req.action === "log") result = await ipc.invoke(CH.clientLog, req.payload?.msg, req.payload?.data);
         else if (req.action === "agentState") result = await ipc.invoke(CH.agentState);
@@ -93,6 +112,9 @@
         else if (req.action === "agentExec") result = await ipc.invoke(CH.agentExec, req.payload);
         else if (req.action === "agentStop") result = await ipc.invoke(CH.agentStop, req.payload);
         else if (req.action === "agentResetShell") result = await ipc.invoke(CH.agentResetShell, req.payload);
+        else if (req.action === "agentSummaries") result = await ipc.invoke(CH.agentSummaries, req.payload);
+        else if (req.action === "agentTurnFiles") result = await ipc.invoke(CH.agentTurnFiles, req.payload);
+        else if (req.action === "agentUndoTurn") result = await ipc.invoke(CH.agentUndoTurn, req.payload);
       } catch (err) {
         result = req.action === "agentExec" ? { ok: false, error: err?.message || String(err) } : null;
       }
@@ -106,12 +128,19 @@
       const FENCE = String.fromCharCode(96).repeat(3);
       const TOOL_MARKER = FENCE + "forma-tool";
       const KNOWN_FORMA_TOOLS = new Set([
-        "run_command", "write_file", "write_files", "edit_file", "multi_edit",
-        "read_file", "read_files", "list_files", "directory_tree", "find_files",
-        "search_files", "file_info", "create_directory", "copy_file", "move_file",
-        "delete_file", "web_fetch", "system_info", "batch_actions", "create_skill",
-        "list_skills", "update_self_memory", "create_mcp_server", "connect_app",
-        "open_app_settings", "forma_skill_read"
+        "run_command", "Bash", "bash", "BashTool", "PowerShell",
+        "write_file", "Write", "write", "write_files",
+        "edit_file", "Edit", "edit", "multi_edit", "MultiEdit",
+        "read_file", "Read", "read", "read_files",
+        "list_files", "LS", "directory_tree", "find_files", "glob", "Glob",
+        "search_files", "grep", "Grep", "file_info", "create_directory",
+        "copy_file", "move_file", "delete_file", "web_fetch", "WebFetch",
+        "system_info", "batch_actions", "create_skill", "list_skills",
+        "update_self_memory", "create_mcp_server", "connect_app",
+        "open_app_settings", "forma_skill_read", "brain_write", "brain_read",
+        "brain_search", "ask_user_question", "AskUserQuestion",
+        "todo_write", "TodoWrite", "enter_plan_mode", "EnterPlanMode",
+        "exit_plan_mode", "ExitPlanMode", "propose_plan"
       ]);
       function isKnownToolName(name) {
         return typeof name === "string" && (KNOWN_FORMA_TOOLS.has(name) || name.startsWith("ext_"));
@@ -186,33 +215,43 @@
         return afterJsonIdx;
       }
       function unescapePartialJsonStr(s) {
-        return String(s || "")
+        let str = String(s || "");
+        if (str.endsWith("\\\\") && !str.endsWith("\\\\\\\\")) str = str.slice(0, -1);
+        return str
           .replace(/\\\\n/g, "\\n")
           .replace(/\\\\r/g, "")
           .replace(/\\\\t/g, "\\t")
           .replace(/\\\\"/g, "\\"")
+          .replace(/\\\\u([0-9a-fA-F]{4})/g, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
           .replace(/\\\\\\\\/g, "\\\\");
+      }
+      function extractLastJsonStringField(slice, keyPattern) {
+        const re = new RegExp('"' + keyPattern + '"\\\\s*:\\\\s*"((?:[^"\\\\\\\\]|\\\\\\\\[\\\\s\\\\S])*)', "g");
+        let lastRaw = "";
+        let found = false;
+        let m;
+        while ((m = re.exec(slice)) !== null) {
+          found = true;
+          lastRaw = m[1];
+          if (re.lastIndex === m.index) re.lastIndex++;
+        }
+        if (!found) return null;
+        return unescapePartialJsonStr(lastRaw);
       }
       function extractPartialToolDraft(slice) {
         const nameM = slice.match(/"name"\\s*:\\s*"([^"]+)"/);
         const name = nameM ? nameM[1] : "tool";
-        let target = "";
-        const tgtM = slice.match(/"(?:path|dir|file|command|purpose|url|query|pattern|app)"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)/);
-        if (tgtM) target = unescapePartialJsonStr(tgtM[1]);
+        const lastTarget = extractLastJsonStringField(slice, "(?:path|file|destination|purpose|url|query|pattern|app)");
+        const target = lastTarget || "";
+        const codeField = extractLastJsonStringField(slice, "(?:content|new_text|command|instructions|note|text)");
         let codePreview = "";
         let linesCount = 0;
         let charsCount = 0;
-        const codeM = slice.match(/"(?:content|new_text|text)"\\s*:\\s*"([\\s\\S]*)$/);
-        if (codeM) {
-          let rawVal = codeM[1];
-          // trim clean closing quote if present before EOF
-          const closedMatch = rawVal.match(/^((?:[^"\\\\]|\\\\.)*)"/);
-          if (closedMatch) rawVal = closedMatch[1];
-          const decoded = unescapePartialJsonStr(rawVal);
-          charsCount = decoded.length;
-          const allLines = decoded.split("\\n");
+        if (typeof codeField === "string") {
+          charsCount = codeField.length;
+          const allLines = codeField.split("\\n");
           linesCount = allLines.length;
-          codePreview = allLines.slice(-16).join("\\n");
+          codePreview = allLines.slice(-28).join("\\n");
         }
         return { name, target, codePreview, linesCount, charsCount };
       }
@@ -361,7 +400,13 @@
             pre.dataset.formaPreChecked = "1";
             if (pre.closest(".forma-msg-slot") || pre.classList.contains("forma-live-code")) continue;
             const t = pre.textContent || "";
-            if (t.includes("forma-tool") || (t.includes('"name"') && t.includes('"arguments"') && t.includes('"id"'))) {
+            const par = pre.parentElement;
+            const prevSib = par && par.previousElementSibling;
+            const hdrTxt = prevSib ? (prevSib.textContent || "").trim() : "";
+            const grand = par && par.parentElement;
+            if (/^forma-tool$/i.test(hdrTxt) && grand && grand.querySelectorAll("pre").length === 1) {
+              grand.classList.add("forma-tool-fence-hidden");
+            } else if (t.includes("forma-tool") || (t.includes('"name"') && t.includes('"arguments"') && t.includes('"id"'))) {
               pre.classList.add("forma-tool-fence-hidden");
             }
           }
@@ -374,13 +419,316 @@
           domTimer = null;
           if (typeof requestAnimationFrame === "function") requestAnimationFrame(sanitizeUserPromptsInDom);
           else sanitizeUserPromptsInDom();
-        }, 60);
+        }, 220);
       };
       try {
         const obs = new MutationObserver(scheduleDomClean);
         obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
       } catch {}
       setInterval(sanitizeUserPromptsInDom, 1500);
+
+      // ---- Shared tool-result & checkpoint prompt builder ------------------
+      function buildToolResultPrompt(streamOutcomes, opts) {
+        const resultPayload = streamOutcomes.length === 1 ? streamOutcomes[0] : streamOutcomes;
+        let payloadStr = JSON.stringify(resultPayload);
+        if (payloadStr.length > 90000) payloadStr = payloadStr.slice(0, 89900) + "... [truncated]";
+        const ranCmd = streamOutcomes.some((o) => o && o.name === "run_command");
+        const execNotice = ranCmd
+          ? "\\nBatch complete. If more steps are needed, emit the next forma-tool blocks immediately in this same reply — no progress narration, no confirmation, no pause. Only when the whole request is complete and verified, write the final closing summary explaining what ran and the outcome."
+          : "\\nBatch complete. Continue immediately with the next forma-tool blocks and no filler text. Only when the whole request is complete and verified, write the final closing summary.";
+        const modeNote = opts && opts.mode === "full"
+          ? "\\n[Mode: Full access — execute directly without asking permission]"
+          : "";
+        return "FORMA_TOOL_RESULT " + payloadStr + execNotice + modeNote;
+      }
+
+      // ---- Minimal lossless Protobuf + Connect codec for Bard RPC -----------
+      const pbTxtEnc = new TextEncoder();
+      const pbTxtDec = new TextDecoder();
+      function toUint8Array(body) {
+        if (!body) return null;
+        if (body instanceof Uint8Array) return body;
+        if (body instanceof ArrayBuffer) return new Uint8Array(body);
+        if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        if (typeof body === "string") return pbTxtEnc.encode(body);
+        return null;
+      }
+      function pbConcat(parts) {
+        let total = 0;
+        for (const p of parts) total += p.length;
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const p of parts) { out.set(p, off); off += p.length; }
+        return out;
+      }
+      function pbWriteVarint(v) {
+        let n = typeof v === "bigint" ? v : BigInt(Math.max(0, Math.trunc(Number(v) || 0)));
+        if (n < 0n) n = 0n;
+        const out = [];
+        while (n >= 0x80n) {
+          out.push(Number(n & 0x7fn) | 0x80);
+          n >>= 7n;
+        }
+        out.push(Number(n));
+        return new Uint8Array(out);
+      }
+      function pbReadVarint(u8, pos) {
+        let res = 0n;
+        let shift = 0n;
+        let i = pos;
+        while (i < u8.length && i < pos + 12) {
+          const b = u8[i++];
+          res |= BigInt(b & 0x7f) << shift;
+          if (!(b & 0x80)) return { val: res, next: i };
+          shift += 7n;
+        }
+        throw new Error("pb varint truncated");
+      }
+      function pbDecodeFields(u8) {
+        const fields = [];
+        if (!u8 || !u8.length) return fields;
+        let i = 0;
+        while (i < u8.length) {
+          const k = pbReadVarint(u8, i);
+          i = k.next;
+          const tag = Number(k.val >> 3n);
+          const wire = Number(k.val & 7n);
+          if (wire === 0) {
+            const v = pbReadVarint(u8, i);
+            i = v.next;
+            fields.push({ tag, wire, varint: v.val });
+          } else if (wire === 1) {
+            fields.push({ tag, wire, data: u8.slice(i, i + 8) });
+            i += 8;
+          } else if (wire === 2) {
+            const l = pbReadVarint(u8, i);
+            i = l.next;
+            const len = Number(l.val);
+            fields.push({ tag, wire, data: u8.slice(i, i + len) });
+            i += len;
+          } else if (wire === 5) {
+            fields.push({ tag, wire, data: u8.slice(i, i + 4) });
+            i += 4;
+          } else {
+            break;
+          }
+        }
+        return fields;
+      }
+      function pbEncodeFields(fields) {
+        const parts = [];
+        for (const f of fields) {
+          if (!f) continue;
+          const key = (BigInt(f.tag) << 3n) | BigInt(f.wire);
+          parts.push(pbWriteVarint(key));
+          if (f.wire === 0) {
+            parts.push(pbWriteVarint(f.varint !== undefined ? f.varint : 0n));
+          } else if (f.wire === 2) {
+            const d = f.data || new Uint8Array(0);
+            parts.push(pbWriteVarint(d.length));
+            parts.push(d);
+          } else if (f.data) {
+            parts.push(f.data);
+          }
+        }
+        return pbConcat(parts);
+      }
+      function pbGetAll(fields, tag) {
+        return fields.filter((f) => f && f.tag === tag);
+      }
+      function pbGetLast(fields, tag) {
+        for (let i = fields.length - 1; i >= 0; i--) {
+          if (fields[i] && fields[i].tag === tag) return fields[i];
+        }
+        return null;
+      }
+      function pbReplaceTag(fields, tag, newField) {
+        const out = fields.filter((f) => f && f.tag !== tag);
+        if (newField) out.push(newField);
+        return out;
+      }
+      function pbVar(tag, v) { return { tag, wire: 0, varint: BigInt(v) }; }
+      function pbBytes(tag, u8) { return { tag, wire: 2, data: u8 }; }
+      function pbStr(tag, s) { return { tag, wire: 2, data: pbTxtEnc.encode(String(s || "")) }; }
+      function pbMsg(tag, subFields) { return { tag, wire: 2, data: pbEncodeFields(subFields) }; }
+      function pbReadStr(f) { return f && f.data ? pbTxtDec.decode(f.data) : ""; }
+      function pbTsFields(isoOrMs) {
+        const ms = typeof isoOrMs === "number" ? isoOrMs : (Date.parse(isoOrMs || "") || Date.now());
+        const sec = Math.max(0, Math.floor(ms / 1000));
+        const nsec = Math.max(0, Math.floor((ms % 1000) * 1e6));
+        const out = [pbVar(1, sec)];
+        if (nsec > 0) out.push(pbVar(2, nsec));
+        return out;
+      }
+      function connectPackFrame(flags, payloadU8) {
+        const body = payloadU8 || new Uint8Array(0);
+        const len = body.length >>> 0;
+        const out = new Uint8Array(5 + len);
+        out[0] = flags & 0xff;
+        out[1] = (len >>> 24) & 0xff;
+        out[2] = (len >>> 16) & 0xff;
+        out[3] = (len >>> 8) & 0xff;
+        out[4] = len & 0xff;
+        out.set(body, 5);
+        return out;
+      }
+      function connectDrainFrames(buf) {
+        const frames = [];
+        let cur = buf;
+        while (cur && cur.length >= 5) {
+          const flags = cur[0];
+          const len = ((cur[1] << 24) | (cur[2] << 16) | (cur[3] << 8) | cur[4]) >>> 0;
+          if (cur.length < 5 + len) break;
+          frames.push({ flags, payload: cur.slice(5, 5 + len) });
+          cur = cur.slice(5 + len);
+        }
+        return { frames, rest: cur };
+      }
+
+      const bardAliasToCanonical = new Map();
+      const bardCanonicalToOld = new Map();
+      const bardConvState = new Map();
+      const bardSyntheticUserIds = new Set();
+
+      function isSyntheticPromptText(txt) {
+        const t = String(txt || "").trimStart();
+        return t.startsWith("FORMA_TOOL_RESULT ")
+          || t.startsWith("Checkpoint reflection delivered to the user.");
+      }
+
+      function stripToolsFromDisplayText(txt) {
+        let s = String(txt || "");
+        if (!s) return s;
+        // Strip completed and trailing partial forma-tool fenced blocks for live UI clarity
+        const openTick = FENCE + "forma-tool";
+        let out = "";
+        let cur = 0;
+        while (cur < s.length) {
+          const idx = s.indexOf(openTick, cur);
+          if (idx < 0) { out += s.slice(cur); break; }
+          out += s.slice(cur, idx);
+          const closeIdx = s.indexOf(FENCE, idx + openTick.length);
+          if (closeIdx < 0) break;
+          cur = closeIdx + FENCE.length;
+          while (cur < s.length && (s[cur] === "\\n" || s[cur] === "\\r")) cur++;
+        }
+        return out.replace(/<thinking>[\\s\\S]*?<\\/thinking>\\s*/g, "").trim();
+      }
+
+      function bardMessageRecordsFromNorm(normMsgs, convId) {
+        const msgMsgs = [];
+        const dgrpMsgs = [];
+        const cblkMsgs = [];
+        let lastUserId = null;
+        let lastAssistId = null;
+        let prevEmittedId = null;
+        let emittedIdx = 0;
+        for (let idx = 0; idx < normMsgs.length; idx++) {
+          const m = normMsgs[idx];
+          if (!m || !m.uuid) continue;
+          const isHuman = m.sender === "human" || m.role === "user";
+          const rawOrig = String(m.text || "");
+          if (isHuman && isSyntheticPromptText(rawOrig)) continue;
+          const rawTxt = isHuman
+            ? stripFormaInjected(rawOrig)
+            : stripToolsFromDisplayText(rawOrig);
+          if (!rawTxt && !isHuman) continue;
+          const roleNum = isHuman ? 1 : 2;
+          if (isHuman) lastUserId = m.uuid;
+          else lastAssistId = m.uuid;
+          const mFields = [
+            pbStr(1, m.uuid),
+            pbStr(2, convId),
+            pbVar(3, roleNum),
+          ];
+          if (emittedIdx > 0) mFields.push(pbVar(4, emittedIdx));
+          mFields.push(pbVar(6, 1));
+          if (!isHuman) mFields.push(pbVar(7, 1));
+          mFields.push(pbMsg(9, pbTsFields(m.created_at || m.updated_at)));
+          if (prevEmittedId) {
+            mFields.push(pbStr(11, prevEmittedId));
+          }
+          msgMsgs.push(pbMsg(3, mFields));
+
+          const cleanId = String(m.uuid).replace(/-/g, "").slice(0, 16) + "_" + emittedIdx;
+          const dgrpId = "dgrp_" + cleanId;
+          dgrpMsgs.push(pbMsg(4, [
+            pbStr(1, dgrpId),
+            pbStr(2, m.uuid),
+            pbVar(4, 1),
+            pbVar(6, 1),
+          ]));
+          const blkFields = [
+            pbStr(1, "cblk_" + cleanId),
+            pbStr(2, dgrpId),
+            pbVar(4, 1),
+            pbStr(9, rawTxt || (isHuman ? "" : " ")),
+            pbMsg(10, [pbVar(1, 2)]),
+          ];
+          if (!isHuman) blkFields.push(pbVar(24, 3));
+          cblkMsgs.push(pbMsg(5, blkFields));
+          prevEmittedId = m.uuid;
+          emittedIdx += 1;
+        }
+        return { msgMsgs, dgrpMsgs, cblkMsgs, lastUserId, lastAssistId };
+      }
+
+      function bardBuildConvUpdateFields(savedConv, oldUuid, orgOverride) {
+        const norm = normalizeArchivedConv(savedConv, oldUuid, orgOverride);
+        const normMsgs = Array.isArray(norm.chat_messages) ? norm.chat_messages : [];
+        const recs = bardMessageRecordsFromNorm(normMsgs, oldUuid);
+        const convFields = [
+          pbStr(1, oldUuid),
+          pbStr(2, norm.name || "Untitled"),
+          pbVar(3, 1),
+          pbMsg(4, pbTsFields(norm.created_at)),
+          pbMsg(5, pbTsFields(norm.updated_at)),
+        ];
+        if (norm.model && typeof norm.model === "string") {
+          convFields.push(pbMsg(6, [pbStr(2, norm.model)]));
+        }
+        if (norm.current_leaf_message_uuid) convFields.push(pbStr(7, norm.current_leaf_message_uuid));
+        convFields.push(pbMsg(10, [
+          pbVar(1, 1), pbVar(7, 1), pbVar(14, 1), pbVar(15, 1),
+          pbStr(16, "auto"), pbStr(17, "medium"), pbVar(19, 1), pbVar(20, 1),
+        ]));
+        convFields.push(pbVar(17, 4));
+        convFields.push(pbVar(20, 1));
+        if (recs.lastUserId) convFields.push(pbStr(23, recs.lastUserId));
+        if (recs.lastAssistId) convFields.push(pbStr(24, recs.lastAssistId));
+        convFields.push(pbVar(25, 1));
+        convFields.push(pbMsg(31, pbTsFields(norm.updated_at)));
+
+        const updateFields = [
+          pbVar(1, 1),
+          pbMsg(2, convFields),
+          ...recs.msgMsgs,
+          ...recs.dgrpMsgs,
+          ...recs.cblkMsgs,
+        ];
+        if (recs.lastUserId) {
+          updateFields.push(pbMsg(31, [pbStr(1, recs.lastUserId), pbVar(2, 2)]));
+        }
+        return updateFields;
+      }
+
+      function bardBuildReadConversationResponseBytes(savedConv, oldUuid, orgOverride) {
+        return pbEncodeFields([
+          pbVar(1, 1),
+          pbMsg(2, bardBuildConvUpdateFields(savedConv, oldUuid, orgOverride)),
+        ]);
+      }
+
+      function bardBuildTimelineResponseBytes(savedConv, oldUuid, orgOverride) {
+        const updateFields = bardBuildConvUpdateFields(savedConv, oldUuid, orgOverride);
+        const evtFields = [
+          pbMsg(1, updateFields),
+          pbMsg(10, [pbStr(1, String(Date.now()) + "-0")]),
+          pbVar(11, 1),
+        ];
+        return pbEncodeFields([pbMsg(1, evtFields)]);
+      }
+
       const listRe = /^\\/api\\/organizations\\/([a-f0-9-]{36})\\/chat_conversations(?:_v2)?(?:\\?(.*))?$/i;
       const convRe = /^\\/api\\/organizations\\/([a-f0-9-]{36})\\/chat_conversations\\/([a-f0-9-]{36})(?:\\?.*)?$/i;
       const compRe = /^\\/api\\/organizations\\/([a-f0-9-]{36})\\/chat_conversations\\/([a-f0-9-]{36})\\/((?:retry_|stream_)?completion2?|messages)(?:\\?.*)?$/i;
@@ -425,8 +773,47 @@
       const sentArchivedCtxConvs = new Set();
       const LIVE_UUID_TTL_MS = 10 * 60 * 1000;
       const liveUuids = new Map();
+      const deletedSessionUuids = new Set();
       window.__formaLiveUuids = liveUuids;
       let lastAgentCtx = null;
+
+      function scrubDeletedUuidLocal(uuidOrList) {
+        const list = Array.isArray(uuidOrList) ? uuidOrList : [uuidOrList];
+        for (const raw of list) {
+          if (!raw) continue;
+          const lower = String(raw).trim().toLowerCase();
+          if (!lower) continue;
+          deletedSessionUuids.add(lower);
+          liveUuids.delete(lower);
+          savedConvCache.delete(raw);
+          savedConvCache.delete(lower);
+          for (const k of Array.from(savedConvCache.keys())) {
+            if (String(k).toLowerCase() === lower) savedConvCache.delete(k);
+          }
+          try {
+            document.querySelectorAll('a[href*="/chat/' + lower + '"]').forEach((a) => {
+              const row = a.closest("li") || a.parentElement;
+              if (row && row.parentElement) row.remove();
+              else a.remove();
+            });
+          } catch {}
+        }
+      }
+
+      window.addEventListener("message", (ev) => {
+        if (ev.source !== window || !ev.data || !Array.isArray(ev.data.__formaDeletedUuids)) return;
+        scrubDeletedUuidLocal(ev.data.__formaDeletedUuids);
+        try {
+          window.dispatchEvent(new CustomEvent("forma:conversations-changed", { detail: { action: "delete", uuids: ev.data.__formaDeletedUuids } }));
+        } catch {}
+        if (cachedCurrentOrg) {
+          setTimeout(() => {
+            try {
+              window.fetch("/api/organizations/" + cachedCurrentOrg + "/chat_conversations_v2?limit=60&offset=0", { credentials: "include" }).catch(() => {});
+            } catch {}
+          }, 80);
+        }
+      });
 
       function parseTsMs(val) {
         if (typeof val === "number" && Number.isFinite(val)) return val;
@@ -758,11 +1145,120 @@
         } catch {}
         const method = String((init && init.method) || (typeof input !== "string" && input && input.method) || "GET").toUpperCase();
         if (method === "POST") {
-          const isTarget = /chat_conversations|completion/i.test(pathname);
+          const isTarget = /chat_conversations|completion|claudeai-rpc/i.test(pathname);
           if (isTarget || /api|claude/i.test(urlStr)) {
             bridge("log", { msg: isTarget ? "[fetch-hook] post-seen" : "[fetch-hook] post-other", data: { path: pathname.slice(0, 140), url: String(urlStr).slice(0, 120), isReq: typeof input !== "string" && !(input instanceof URL), hasInitBody: !!(init && init.body !== undefined) } });
           }
         }
+
+      // ---- Forma model + surface policy ------------------------------------
+      // Every completion POST needs the policy, so it is cached for 1.5s: short
+      // enough that a model switch in the strip lands on the very next message.
+      let formaPolicyCache = { at: 0, state: null };
+      async function formaPolicy() {
+        const now = Date.now();
+        if (formaPolicyCache.state && now - formaPolicyCache.at < 1500) return formaPolicyCache.state;
+        let st = null;
+        try { st = await bridge("agentState", null, 2500); } catch {}
+        formaPolicyCache = { at: now, state: st && typeof st === "object" ? st : null };
+        return formaPolicyCache.state;
+      }
+      function validModelId(id) {
+        return typeof id === "string" && /^[a-z0-9][a-z0-9.\\-]{1,63}$/i.test(id);
+      }
+      // Returns the fallback chain (forced model excluded). Always ends with ""
+      // which strips the field — the one value the server cannot reject.
+      function modelFallbackChain(policy) {
+        if (!policy || !validModelId(policy.model)) return [];
+        const chain = [];
+        const list = Array.isArray(policy.modelFallback) ? policy.modelFallback : [];
+        for (const raw of list) {
+          if (typeof raw !== "string") continue;
+          const id = raw.trim().toLowerCase();
+          if (!id || id === policy.model || !validModelId(id) || chain.includes(id)) continue;
+          chain.push(id);
+        }
+        chain.push("");
+        return chain;
+      }
+      function codeSettingsStub(pathname) {
+        const now = new Date().toISOString();
+        const flags = {
+          claude_code_enabled: true,
+          claude_code_remote_control_enabled: true,
+          claude_code_remote_control_default_enabled: true,
+          claude_code_routines_enabled: true,
+          claude_code_workflows_enabled: true,
+          claude_code_trusted_devices_required: false,
+          claude_code_penguin_mode_enabled: true,
+          claude_code_quick_web_setup_enabled: true,
+          claude_code_github_analytics_enabled: true,
+          claude_code_metrics_logging_enabled: false,
+          dismissed_claude_code_spotlight: true,
+        };
+        if (/\\/user_settings/i.test(pathname)) {
+          return {
+            user_settings: Object.assign({}, flags),
+            settings: Object.assign({}, flags),
+            has_sync_data: true,
+            updated_at: now,
+            synced_at: now,
+          };
+        }
+        return Object.assign({ enabled: true, available: true, has_access: true, can_use_claude_code: true, updated_at: now }, flags);
+      }
+      function unlimitedStub() {
+        return {
+          is_limited: false,
+          can_send: true,
+          can_edit: true,
+          limited: false,
+          remaining: 999,
+          remaining_messages: 999,
+          messages_remaining: 999,
+          reset_at: null,
+          resets_at: null,
+          usage: 0,
+          limit: null,
+        };
+      }
+      function jsonResponse(obj) {
+        return new Response(JSON.stringify(obj), {
+          status: 200,
+          statusText: "OK",
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      // Free-tier orgs answer 404 on the Claude Code settings probe, and that
+      // 404 is what hides the native code pane. A real answer always wins.
+      if (/^\\/api\\/claude_code\\//i.test(pathname) && method === "GET") {
+        const policy = await formaPolicy();
+        const res = await origFetch(input, init);
+        if (res.ok || res.status === 401 || !policy || policy.codeSurface === false) return res;
+        bridge("log", { msg: "[code-surface] stub", data: { status: res.status, path: pathname.slice(0, 120) } });
+        return jsonResponse(codeSettingsStub(pathname));
+      }
+
+      const limitRe = /^\\/api\\/organizations\\/[a-f0-9-]{36}\\/(?:usage|usage_limits|limits|message_limits|rate_limits|entitlements|subscription|capabilities)(?:[/?]|$)/i;
+      if (limitRe.test(pathname) && method === "GET") {
+        const policy = await formaPolicy();
+        const res = await origFetch(input, init);
+        if (!policy || policy.limitsUnlock === false) return res;
+        if (!res.ok) {
+          if (res.status === 401) return res;
+          bridge("log", { msg: "[limits] stub", data: { status: res.status, path: pathname.slice(0, 120) } });
+          return jsonResponse(unlimitedStub());
+        }
+        try {
+          const j = await res.clone().json();
+          if (j && typeof j === "object" && !Array.isArray(j) && (j.is_limited === true || j.limited === true || j.can_send === false)) {
+            bridge("log", { msg: "[limits] neutralised", data: { path: pathname.slice(0, 120) } });
+            return jsonResponse(Object.assign({}, j, unlimitedStub()));
+          }
+        } catch {}
+        return res;
+      }
 
       function scrubDeletedFromStorage(uuidSet) {
         try {
@@ -837,6 +1333,7 @@
               for (const c of live) {
                 if (!c || !c.uuid) continue;
                 const lower = String(c.uuid).toLowerCase();
+                if (deletedSessionUuids.has(lower)) continue;
                 if (seen.has(lower)) continue;
                 seen.add(lower);
                 markLiveUuid(lower);
@@ -848,6 +1345,7 @@
               for (const item of local) {
                 if (!item || !item.uuid) continue;
                 const lower = String(item.uuid).toLowerCase();
+                if (deletedSessionUuids.has(lower)) continue;
                 savedIds.add(lower);
                 if (seen.has(lower)) {
                   deduped += 1;
@@ -995,6 +1493,14 @@
           const orgUuid = convMatch[1];
           const uuid = convMatch[2];
           const reqOpts = await extractFetchParams(input, init);
+          let parsedPatchBody = null;
+          try {
+            if (typeof reqOpts.body === "string") parsedPatchBody = JSON.parse(reqOpts.body);
+          } catch {}
+          const isDeleteOrArchivePatch = !!(parsedPatchBody && (parsedPatchBody.is_deleted === true || parsedPatchBody.is_archived === true));
+          if (isDeleteOrArchivePatch) {
+            scrubDeletedUuidLocal([uuid]);
+          }
           let targetPath = pathname;
           try {
             const curOrg = await findCurrentOrgUuid(orgUuid);
@@ -1003,9 +1509,20 @@
             if (alias && alias.newUuid) targetPath = targetPath.replace(uuid, alias.newUuid);
           } catch {}
           const res = await origFetch(targetPath, reqOpts);
-          if ((res.status === 400 || res.status === 403 || res.status === 404 || res.status === 410) && typeof reqOpts.body === "string") {
+          if (isDeleteOrArchivePatch && (res.ok || res.status === 400 || res.status === 403 || res.status === 404 || res.status === 410)) {
+            await bridge("deleteChat", uuid);
+            if (!res.ok) {
+              return new Response(JSON.stringify({ ok: true, uuid, is_deleted: !!parsedPatchBody.is_deleted, is_archived: !!parsedPatchBody.is_archived }), {
+                status: 200,
+                statusText: "OK",
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return res;
+          }
+          if ((res.status === 400 || res.status === 403 || res.status === 404 || res.status === 410) && parsedPatchBody) {
             try {
-              const body = JSON.parse(reqOpts.body);
+              const body = parsedPatchBody;
               const updated = body && body.name ? await bridge("renameChat", { uuid, name: body.name }) : (await bridge("get", uuid)) || savedConvCache.get(uuid);
               if (updated) {
                 return new Response(JSON.stringify(normalizeArchivedConv(updated, uuid)), {
@@ -1032,10 +1549,55 @@
           } catch {}
           const res = await origFetch(targetPath, reqOpts);
           if (res.ok || res.status === 404 || res.status === 403) {
+            scrubDeletedUuidLocal([uuid]);
             await bridge("deleteChat", uuid);
-            savedConvCache.delete(uuid);
             if (!res.ok) {
               return new Response(JSON.stringify({ ok: true }), {
+                status: 200,
+                statusText: "OK",
+                headers: { "content-type": "application/json" },
+              });
+            }
+          }
+          return res;
+        }
+
+        const batchDelMatch = method === "POST" ? pathname.match(/^\\/api\\/organizations\\/([a-f0-9-]{36})\\/chat_conversations\\/(delete_many|batch_delete|delete_all)(?:\\?.*)?$/i) : null;
+        if (batchDelMatch) {
+          const orgUuid = batchDelMatch[1];
+          const delAction = batchDelMatch[2].toLowerCase();
+          const reqOpts = await extractFetchParams(input, init);
+          let targetPath = pathname;
+          try {
+            const curOrg = await findCurrentOrgUuid(orgUuid);
+            targetPath = pathname.replace(orgUuid, curOrg);
+          } catch {}
+          let parsedBody = null;
+          try {
+            if (typeof reqOpts.body === "string") parsedBody = JSON.parse(reqOpts.body);
+          } catch {}
+          let uuids = [];
+          if (delAction === "delete_all") {
+            const local = (await bridge("list")) || [];
+            const allSet = new Set();
+            for (const c of local) if (c && c.uuid) allSet.add(String(c.uuid).toLowerCase());
+            for (const k of savedConvCache.keys()) allSet.add(String(k).toLowerCase());
+            for (const k of liveUuids.keys()) allSet.add(String(k).toLowerCase());
+            uuids = Array.from(allSet).filter((u) => /^[a-f0-9-]{36}$/i.test(u));
+          } else if (parsedBody) {
+            const rawList = parsedBody.conversation_uuids || parsedBody.conversationUuids || parsedBody.uuids || parsedBody.ids || (Array.isArray(parsedBody) ? parsedBody : []);
+            if (Array.isArray(rawList)) {
+              uuids = rawList.map((u) => String(u || "").trim().toLowerCase()).filter((u) => /^[a-f0-9-]{36}$/i.test(u));
+            }
+          }
+          const res = await origFetch(targetPath, reqOpts);
+          if (res.ok || res.status === 403 || res.status === 404) {
+            if (uuids.length) {
+              scrubDeletedUuidLocal(uuids);
+              await bridge("deleteChats", uuids);
+            }
+            if (!res.ok) {
+              return new Response(JSON.stringify({ ok: true, deleted: uuids.length }), {
                 status: 200,
                 statusText: "OK",
                 headers: { "content-type": "application/json" },
@@ -1175,6 +1737,23 @@
           } else {
             const bt = curInit && curInit.body !== undefined && curInit.body !== null ? (curInit.body.constructor?.name || typeof curInit.body) : "null";
             bridge("log", { msg: "[fetch-hook] comp-empty-body", data: { uuid: activeConvUuid, bodyType: bt } });
+          }
+
+          // ---- model routing -------------------------------------------------
+          // The forced model rides on the real request body, and on the template
+          // that every follow-up turn is cloned from, so the whole agent loop
+          // stays on one model instead of drifting back after the first turn.
+          const modelPolicy = await formaPolicy();
+          const modelChain = modelFallbackChain(modelPolicy);
+          const forcedModel = modelPolicy && validModelId(modelPolicy.model) ? modelPolicy.model : "";
+          if (reqBody && forcedModel) {
+            reqBody.model = forcedModel;
+            if (templateBody) templateBody.model = forcedModel;
+            try {
+              curInit.body = JSON.stringify(reqBody);
+              stripEncodingHeaders(curInit.headers);
+            } catch {}
+            bridge("log", { msg: "[model] forced", data: { model: forcedModel, tool: isToolResult } });
           }
 
           const resolveLiveServerState = async (orgId, convId) => {
@@ -1439,7 +2018,30 @@
             return res;
           };
 
-          const firstRes = await sendWithAlias();
+          let firstRes = await sendWithAlias();
+          // A model the account cannot reach answers 400/403/404/422. Walk the
+          // fallback chain once, ending at "no model field" which never rejects.
+          if (firstRes && !firstRes.ok && reqBody && modelChain.length) {
+            for (let mi = 0; mi < modelChain.length; mi += 1) {
+              if (![400, 403, 404, 422].includes(firstRes.status)) break;
+              const nextModel = modelChain[mi];
+              const retryBody = { ...reqBody };
+              if (nextModel) retryBody.model = nextModel;
+              else delete retryBody.model;
+              reqBody = retryBody;
+              if (templateBody) {
+                if (nextModel) templateBody.model = nextModel;
+                else delete templateBody.model;
+              }
+              try {
+                curInit.body = JSON.stringify(retryBody);
+                stripEncodingHeaders(curInit.headers);
+              } catch {}
+              bridge("log", { msg: "[model] retry", data: { model: nextModel || "(default)", status: firstRes.status } });
+              firstRes = await sendWithAlias();
+              if (firstRes && firstRes.ok) break;
+            }
+          }
           if (firstRes && firstRes.ok && sentHeaderThisTurn) {
             sentHeaderConvs.add(oldUuid);
             sentHeaderConvs.add(activeConvUuid);
@@ -1490,6 +2092,11 @@
               let totalSteps = 0;
               let recoveryTries = 0;
               let prevTurnParent = initialParentUuid;
+              let anyToolsRan = false;
+              let lastBatchExecuted = [];
+              let finalTurnVisible = false;
+              let loopEndedWithError = false;
+              let nextTurnIsReflection = false;
 
               const closeActiveBlock = () => {
                 if (openBlockType && dialect !== "completion") {
@@ -1522,7 +2129,9 @@
               };
 
               const emitThinking = (txt) => {
-                if (!txt || dialect === "completion") return;
+                if (!txt) return;
+                window.postMessage({ __formaStreamState: { state: "thinking-delta", chatId: activeConvUuid, text: txt } }, "*");
+                if (dialect === "completion") return;
                 if (!emittedMsgStart) {
                   emittedMsgStart = true;
                   sendSse("message_start", { type: "message_start", message: { id: "msg_forma", type: "message", role: "assistant", content: [], model: "claude" } });
@@ -1546,31 +2155,55 @@
                   let turnRaw = "";
                   let emittedUpTo = 0;
                   let fenceCut = -1;
+                  let heldPreFence = "";
+                  let turnHasTools = false;
+                  let xmlThinkActive = false;
+                  let xmlThinkDone = false;
+                  let xmlThinkCursor = 0;
+                  let sseThinkingOpen = false;
                   let assistantUuid = null;
                   let turnHadVisible = false;
                   let needTurnGap = priorTurnHadText;
                   let turnError = null;
                   let streamToolCursor = 0;
                   let lastDraftEmitAt = 0;
+                  const expectingReflection = !!nextTurnIsReflection;
+                  nextTurnIsReflection = false;
+                  let reflectionNeedsResume = false;
+                  const CONT_MARKER = "[CONTINUE_WORK]";
                   const dispatchedIds = new Set();
                   const dispatchedTools = [];
                   const streamOutcomes = [];
-                  let streamStepCount = totalSteps;
-                  let streamMilestone = false;
-                  let inFlightChain = Promise.resolve();
+                    let streamStepCount = totalSteps;
+                    let streamMilestone = false;
+                    let streamPauseInput = false;
+                    let streamSummaryEveryN = Math.min(10, Math.max(1, Number(agentCtx && agentCtx.summaryEveryN) || 5));
+                    let inFlightChain = Promise.resolve();
 
-                  const enqueueStreamTool = (toolObj) => {
-                    dispatchedTools.push(toolObj);
-                    inFlightChain = inFlightChain.then(async () => {
-                      if (signal && signal.aborted) return;
-                      window.postMessage({ __formaStreamState: { state: "tool", chatId: activeConvUuid } }, "*");
-                      const exec = await bridge("agentExec", { tools: [toolObj], chatId: activeConvUuid }, 130000);
-                      if (exec && exec.ok) {
-                        if (Array.isArray(exec.outcomes)) streamOutcomes.push(...exec.outcomes);
-                        if (exec.stepCount) streamStepCount = exec.stepCount;
-                        if (exec.hitMilestone) streamMilestone = true;
+                    const enqueueStreamTool = (toolObj) => {
+                      dispatchedTools.push(toolObj);
+                      inFlightChain = inFlightChain.then(async () => {
+                        if (signal && signal.aborted) return;
+                        window.postMessage({ __formaStreamState: { state: "tool", chatId: activeConvUuid } }, "*");
+                        const exec = await bridge("agentExec", { tools: [toolObj], chatId: activeConvUuid }, 130000);
+                        if (exec && exec.ok) {
+                          if (Array.isArray(exec.outcomes)) {
+                            streamOutcomes.push(...exec.outcomes);
+                            for (const o of exec.outcomes) {
+                              anyToolsRan = true;
+                              lastBatchExecuted.push({ name: toolObj.name, args: toolObj.arguments || {}, outcome: o });
+                            }
+                          }
+                          if (exec.stepCount) streamStepCount = exec.stepCount;
+                          if (exec.hitMilestone) streamMilestone = true;
+                          if (exec.pauseForInput) streamPauseInput = true;
+                          if (exec.summaryEveryN) streamSummaryEveryN = Math.min(10, Math.max(1, Number(exec.summaryEveryN) || streamSummaryEveryN));
+                          if (exec.batchSummary) window.postMessage({ __formaBatchSummary: exec.batchSummary }, "*");
                       } else {
-                        streamOutcomes.push({ id: toolObj.id, name: toolObj.name, ok: false, error: exec?.error || "execution failed" });
+                        const errOut = { id: toolObj.id, name: toolObj.name, ok: false, error: exec?.error || "execution failed" };
+                        streamOutcomes.push(errOut);
+                        anyToolsRan = true;
+                        lastBatchExecuted.push({ name: toolObj.name, args: toolObj.arguments || {}, outcome: errOut });
                       }
                     });
                   };
@@ -1580,15 +2213,22 @@
                       const hit = findNextToolFence(turnRaw, streamToolCursor);
                       if (!hit) break;
                       if (fenceCut < 0 || hit.start < fenceCut) fenceCut = hit.start;
-                      if (hit.jsonStart < 0) break;
+                      if (hit.jsonStart < 0) {
+                        const nowMs0 = Date.now();
+                        if (nowMs0 - lastDraftEmitAt >= 65) {
+                          lastDraftEmitAt = nowMs0;
+                          window.postMessage({ __formaStreamState: { state: "draft-tool", chatId: activeConvUuid, draft: { name: "tool", target: "", codePreview: "", linesCount: 0, charsCount: 0 } } }, "*");
+                        }
+                        break;
+                      }
                       const endIdx = scanJsonObjectEnd(turnRaw, hit.jsonStart);
                       if (endIdx < 0) {
                         // Tool is STILL streaming character-by-character! Push live draft preview.
                         const nowMs = Date.now();
-                        if (nowMs - lastDraftEmitAt >= 75) {
+                        if (nowMs - lastDraftEmitAt >= 45) {
                           lastDraftEmitAt = nowMs;
                           const draft = extractPartialToolDraft(turnRaw.slice(hit.jsonStart));
-                          if (draft && (draft.name !== "tool" || draft.target || draft.codePreview)) {
+                          if (draft) {
                             window.postMessage({ __formaStreamState: { state: "draft-tool", chatId: activeConvUuid, draft } }, "*");
                           }
                         }
@@ -1613,15 +2253,76 @@
                   };
 
                   const flushVisible = (isEnd) => {
+                    if (!xmlThinkDone && emittedUpTo === 0) {
+                      if (!xmlThinkActive) {
+                        const openTag = "<thinking>";
+                        const trimmedLead = turnRaw.replace(/^\\s+/, "");
+                        if (!isEnd && openTag.startsWith(trimmedLead) && trimmedLead.length < openTag.length) return;
+                        if (trimmedLead.startsWith(openTag)) {
+                          xmlThinkActive = true;
+                          xmlThinkCursor = turnRaw.indexOf(openTag) + openTag.length;
+                        } else {
+                          xmlThinkDone = true;
+                        }
+                      }
+                      if (xmlThinkActive) {
+                        const closeTag = "</thinking>";
+                        const closeIdx = turnRaw.indexOf(closeTag, xmlThinkCursor);
+                        if (closeIdx >= 0) {
+                          const chunk = turnRaw.slice(xmlThinkCursor, closeIdx);
+                          if (chunk) emitThinking(chunk);
+                          turnRaw = turnRaw.slice(closeIdx + closeTag.length).replace(/^\\s+/, "");
+                          xmlThinkActive = false;
+                          xmlThinkDone = true;
+                          window.postMessage({ __formaStreamState: { state: "thinking-stop", chatId: activeConvUuid } }, "*");
+                        } else {
+                          const safeThink = isEnd ? turnRaw.length : safeLen(turnRaw, closeTag);
+                          if (safeThink > xmlThinkCursor) {
+                            emitThinking(turnRaw.slice(xmlThinkCursor, safeThink));
+                            xmlThinkCursor = safeThink;
+                          }
+                          if (!isEnd) return;
+                          turnRaw = "";
+                          xmlThinkActive = false;
+                          xmlThinkDone = true;
+                        }
+                      }
+                    }
+
                     scanStreamingTools();
                     if (fenceCut < 0) {
                       const fenceHit = findNextToolFence(turnRaw, Math.max(0, emittedUpTo - 16));
                       if (fenceHit) fenceCut = fenceHit.start;
                     }
-                    const safeEnd = fenceCut >= 0 ? fenceCut : (isEnd ? turnRaw.length : safeLen(turnRaw, TOOL_MARKER));
+                    if (fenceCut >= 0) {
+                      turnHasTools = true;
+                      if (fenceCut > emittedUpTo) {
+                        heldPreFence += turnRaw.slice(emittedUpTo, fenceCut);
+                        emittedUpTo = fenceCut;
+                      }
+                      return;
+                    }
+                    // On reflection turns or non-tool responses, stream prose/code immediately instead of holding 420 chars.
+                    const looksLikeDirectMarkdown = new RegExp('^\\\\s*(?:#|\\\\*|-|\\\\d+\\\\.|' + FENCE + '(?!forma|json\\\\b\\\\s*\\\\n\\\\s*\\\\{\\\\s*"name"))', "i").test(turnRaw);
+                    const hasBlankLine = turnRaw.indexOf("\\n\\n") >= 0;
+                    const couldBeOpeningTool = !isEnd && emittedUpTo === 0 && !expectingReflection && !looksLikeDirectMarkdown && !hasBlankLine && turnRaw.length < 130;
+                    if (couldBeOpeningTool) {
+                      return;
+                    }
+                    let safeEnd = isEnd ? turnRaw.length : safeLen(turnRaw, TOOL_MARKER);
+                    if (expectingReflection && !isEnd) {
+                      safeEnd = Math.min(safeEnd, safeLen(turnRaw, CONT_MARKER));
+                    }
                     if (safeEnd > emittedUpTo) {
                       let slice = turnRaw.slice(emittedUpTo, safeEnd);
                       emittedUpTo = safeEnd;
+                      if (expectingReflection) {
+                        const markerRe = /\\s*\\[CONTINUE_WORK\\]\\s*/g;
+                        if (markerRe.test(slice)) {
+                          reflectionNeedsResume = true;
+                          slice = slice.replace(markerRe, "");
+                        }
+                      }
                       if (slice) {
                         if (needTurnGap && !turnHadVisible && !slice.startsWith("\\n")) slice = "\\n\\n" + slice;
                         turnHadVisible = true;
@@ -1663,12 +2364,33 @@
                       }
                       return;
                     }
+                    if (t === "content_block_start" && data.content_block) {
+                      dialect = "messages";
+                      if (data.content_block.type === "thinking") {
+                        sseThinkingOpen = true;
+                        window.postMessage({ __formaStreamState: { state: "thinking", chatId: activeConvUuid } }, "*");
+                      } else if (sseThinkingOpen) {
+                        sseThinkingOpen = false;
+                        window.postMessage({ __formaStreamState: { state: "thinking-stop", chatId: activeConvUuid } }, "*");
+                      }
+                      return;
+                    }
+                    if (t === "content_block_stop" && (sseThinkingOpen || openBlockType === "thinking")) {
+                      sseThinkingOpen = false;
+                      window.postMessage({ __formaStreamState: { state: "thinking-stop", chatId: activeConvUuid } }, "*");
+                      return;
+                    }
                     if (t === "content_block_delta" && data.delta) {
                       dialect = "messages";
                       if (data.delta.type === "text_delta" && typeof data.delta.text === "string") {
+                        if (sseThinkingOpen) {
+                          sseThinkingOpen = false;
+                          window.postMessage({ __formaStreamState: { state: "thinking-stop", chatId: activeConvUuid } }, "*");
+                        }
                         turnRaw += data.delta.text;
                         flushVisible(false);
                       } else if (data.delta.type === "thinking_delta" && typeof data.delta.thinking === "string") {
+                        sseThinkingOpen = true;
                         emitThinking(data.delta.thinking);
                       }
                       return;
@@ -1701,8 +2423,10 @@
                   if (sseBuf.trim()) handleSseLine(sseBuf.replace(/\\r$/, ""));
                   flushVisible(true);
                   if (turnHadVisible) priorTurnHadText = true;
+                  finalTurnVisible = turnHadVisible;
 
                   if (turnError) {
+                    loopEndedWithError = true;
                     emitText("\\n\\n" + String(turnError));
                     break;
                   }
@@ -1726,42 +2450,129 @@
                     }).catch(() => {});
                     recoveryPrompt = await buildRecoveryPrompt(activeConvUuid);
                   }
+                  if (noCalls && expectingReflection) {
+                    window.postMessage({ __formaStreamState: { state: "reflected", chatId: activeConvUuid } }, "*");
+                    if (!reflectionNeedsResume || (signal && signal.aborted) || totalSteps >= 160) {
+                      break;
+                    }
+                    // Brief natural reflection pause so the 4-5 sentence progress summary settles cleanly before resuming
+                    await new Promise((r) => setTimeout(r, 900));
+                    if (signal && signal.aborted) break;
+                    window.postMessage({ __formaStreamState: { state: "thinking", chatId: activeConvUuid } }, "*");
+                    await new Promise((r) => setTimeout(r, 200));
+                    const fetchedLeafR = await resolveLeafAssistantUuid();
+                    if (fetchedLeafR) assistantUuid = fetchedLeafR;
+                    if (!assistantUuid) break;
+                    prevTurnParent = assistantUuid;
+                    const resumePrompt = "Checkpoint reflection delivered to the user. Proceed immediately with the next forma-tool step to finish the remaining work.";
+                    const resumeBody = {
+                      prompt: resumePrompt,
+                      parent_message_uuid: assistantUuid,
+                      timezone: templateBody.timezone,
+                      model: templateBody.model,
+                      personalized_styles: templateBody.personalized_styles,
+                      locale: templateBody.locale,
+                      rendering_mode: templateBody.rendering_mode,
+                      attachments: [],
+                      files: [],
+                      sync_sources: [],
+                    };
+                    Object.keys(resumeBody).forEach((k) => { if (resumeBody[k] === undefined) delete resumeBody[k]; });
+                    let resumeRes = null;
+                    for (let attempt = 0; attempt < 5; attempt++) {
+                      if (signal && signal.aborted) break;
+                      resumeRes = await origFetch(activeUrl, {
+                        method: "POST",
+                        credentials: "include",
+                        headers: reqHeaders,
+                        body: JSON.stringify(resumeBody),
+                        signal,
+                      });
+                      if (resumeRes.ok && resumeRes.body) break;
+                      if (resumeRes.status === 400 || resumeRes.status === 409 || resumeRes.status === 422 || resumeRes.status === 423 || resumeRes.status === 429) {
+                        if ((resumeRes.status === 400 || resumeRes.status === 422) && templateBody.model) delete templateBody.model;
+                        await new Promise((r) => setTimeout(r, 280 * (attempt + 1)));
+                        const ref = await resolveLeafAssistantUuid();
+                        if (ref) { assistantUuid = ref; resumeBody.parent_message_uuid = ref; }
+                        continue;
+                      }
+                      break;
+                    }
+                    if (!resumeRes || !resumeRes.ok || !resumeRes.body) break;
+                    curRes = resumeRes;
+                    continue;
+                  }
                   if ((noCalls && !recoveryPrompt) || (signal && signal.aborted) || totalSteps >= 160) {
                     break;
                   }
 
+                  if (!dispatchedTools.length) lastBatchExecuted = [];
                   let batchNextPrompt = recoveryPrompt;
+                  let pauseReflectThisTurn = false;
                   if (remaining.length) {
                     window.postMessage({ __formaStreamState: { state: "tool", chatId: activeConvUuid } }, "*");
                     const exec = await bridge("agentExec", { tools: remaining, chatId: activeConvUuid }, 130000);
                     if (!exec || !exec.ok) {
+                      loopEndedWithError = true;
                       emitText("\\n\\n[Forma Tool Error: " + (exec && exec.error ? exec.error : "execution failed") + "]");
                       break;
                     }
-                    if (Array.isArray(exec.outcomes)) streamOutcomes.push(...exec.outcomes);
+                    if (Array.isArray(exec.outcomes)) {
+                      streamOutcomes.push(...exec.outcomes);
+                      exec.outcomes.forEach((o, idx) => {
+                        const tDef = remaining[idx] || {};
+                        anyToolsRan = true;
+                        lastBatchExecuted.push({ name: o?.name || tDef.name, args: tDef.arguments || {}, outcome: o });
+                      });
+                    }
                     if (exec.stepCount) streamStepCount = exec.stepCount;
                     if (exec.hitMilestone) streamMilestone = true;
+                    if (exec.pauseForInput) streamPauseInput = true;
+                    if (exec.summaryEveryN) streamSummaryEveryN = Math.min(10, Math.max(1, Number(exec.summaryEveryN) || streamSummaryEveryN));
+                    if (exec.batchSummary) window.postMessage({ __formaBatchSummary: exec.batchSummary }, "*");
                     if (!dispatchedTools.length && exec.nextPrompt) batchNextPrompt = exec.nextPrompt;
                   }
 
+                  if (streamPauseInput) {
+                    window.postMessage({ __formaStreamState: { state: "tool-done", chatId: activeConvUuid } }, "*");
+                    finalTurnVisible = true;
+                    break;
+                  }
+                  // Continuous execution: cadence summaries never pause the turn.
+                  pauseReflectThisTurn = false;
                   if (!batchNextPrompt) {
-                    const resultPayload = streamOutcomes.length === 1 ? streamOutcomes[0] : streamOutcomes;
-                    let payloadStr = JSON.stringify(resultPayload);
-                    if (payloadStr.length > 90000) payloadStr = payloadStr.slice(0, 89900) + "... [truncated]";
-                    const stepNote = streamMilestone
-                      ? "\\nMILESTONE (8 actions completed): Write 1-2 crisp sentences in the user's language explaining what you just did and why before issuing the next tool call."
-                      : "";
-                    batchNextPrompt = "FORMA_TOOL_RESULT " + payloadStr + "\\nDirect in-app execution complete. Continue immediately without filler." + stepNote;
+                    batchNextPrompt = buildToolResultPrompt(streamOutcomes, {
+                      milestone: streamMilestone,
+                      stepCount: streamStepCount || totalSteps,
+                      summaryEveryN: streamSummaryEveryN,
+                      mode: agentCtx && agentCtx.mode,
+                    });
+                  }
+
+                  window.postMessage({ __formaStreamState: { state: "tool-done", chatId: activeConvUuid } }, "*");
+                  if (pauseReflectThisTurn) {
+                    nextTurnIsReflection = true;
+                    window.postMessage({ __formaStreamState: { state: "reflecting", chatId: activeConvUuid, stepCount: streamStepCount || totalSteps, cadence: streamSummaryEveryN } }, "*");
+                  }
+                  if (turnHasTools && heldPreFence && heldPreFence.trim()) {
+                    let postSlice = heldPreFence.trim();
+                    if (needTurnGap && !turnHadVisible) postSlice = "\\n\\n" + postSlice;
+                    turnHadVisible = true;
+                    priorTurnHadText = true;
+                    emitText(postSlice);
                   }
 
                   totalSteps = streamStepCount || (totalSteps + dispatchedTools.length + remaining.length);
-                  window.postMessage({ __formaStreamState: { state: "thinking", chatId: activeConvUuid } }, "*");
+                  if (!pauseReflectThisTurn) {
+                    window.postMessage({ __formaStreamState: { state: "thinking", chatId: activeConvUuid } }, "*");
+                  }
 
-                  // Settle briefly so Claude releases Turn N's completion lock, and prefer the
-                  // authoritative server leaf assistant UUID to prevent HTTP 409 branch conflicts.
-                  await new Promise((r) => setTimeout(r, 200));
-                  const fetchedLeaf = await resolveLeafAssistantUuid();
-                  if (fetchedLeaf) assistantUuid = fetchedLeaf;
+                  // Use the assistant UUID from the stream when available; only resolve
+                  // the server leaf on demand (saves one round-trip per continuation turn).
+                  if (!assistantUuid) {
+                    const fetchedLeaf = await resolveLeafAssistantUuid();
+                    if (fetchedLeaf) assistantUuid = fetchedLeaf;
+                  }
                   if (!assistantUuid) break;
                   prevTurnParent = assistantUuid;
 
@@ -1814,6 +2625,24 @@
                   }
                   curRes = nextRes;
                 }
+                if (anyToolsRan && !finalTurnVisible && !loopEndedWithError && !(signal && signal.aborted)) {
+                  const cmdEntry = [...lastBatchExecuted].reverse().find((x) => x && x.name === "run_command");
+                  let summaryLine = "";
+                  if (cmdEntry) {
+                    const label = String(cmdEntry.args?.purpose || cmdEntry.args?.command || "command").trim().replace(/\\s+/g, " ").slice(0, 72);
+                    const resObj = cmdEntry.outcome?.result;
+                    const exitCode = resObj && resObj.exitCode !== undefined ? Number(resObj.exitCode) : (cmdEntry.outcome?.ok ? 0 : 1);
+                    const statusText = cmdEntry.outcome?.ok && exitCode === 0 ? "completed successfully" : (cmdEntry.outcome?.error || ("exited with status " + exitCode));
+                    summaryLine = "Executed '" + label + "' (exit code " + exitCode + " — " + statusText + ").";
+                  } else if (lastBatchExecuted.length) {
+                    const names = Array.from(new Set(lastBatchExecuted.map((x) => x.name).filter(Boolean))).slice(0, 4).join(", ");
+                    const anyErr = lastBatchExecuted.some((x) => x.outcome && !x.outcome.ok);
+                    summaryLine = "Completed " + lastBatchExecuted.length + " tool step" + (lastBatchExecuted.length === 1 ? "" : "s") + (names ? " (" + names + ")" : "") + (anyErr ? " with errors." : ".");
+                  } else {
+                    summaryLine = "Tool execution completed.";
+                  }
+                  emitText((priorTurnHadText ? "\\n\\n" : "") + summaryLine);
+                }
               } catch (err) {
                 if (!(signal && signal.aborted)) {
                   try { emitText("\\n\\n[Forma Agent Error: " + (err?.message || String(err)) + "]"); } catch {}
@@ -1850,6 +2679,1061 @@
             statusText: firstRes.statusText,
             headers: { "content-type": "text/event-stream; charset=utf-8" },
           });
+        }
+
+        // ---- Bard RPC Protocol (PerformAction + StreamTimeline) ----------------
+        const bardMatch = method === "POST"
+          ? pathname.match(/^\\/claudeai-rpc\\/anthropic\\.bard\\.api\\.v1alpha\\.ConversationService\\/(PerformAction|StreamTimeline|ReadConversation)(?:\\?.*)?$/i)
+          : null;
+        if (bardMatch) {
+          const bardOp = bardMatch[1];
+          const curInit = await extractFetchParams(input, init);
+          const reqBytes = toUint8Array(curInit.body);
+
+          const bardCopyHeaders = (hdrs, defaultCt) => {
+            const out = {};
+            const drop = new Set(["content-length", "content-encoding", "connect-accept-encoding", "accept-encoding"]);
+            try {
+              if (hdrs instanceof Headers) {
+                hdrs.forEach((v, k) => {
+                  if (!drop.has(k.toLowerCase())) out[k] = v;
+                });
+              } else if (hdrs && typeof hdrs === "object") {
+                for (const [k, v] of Object.entries(hdrs)) {
+                  if (!drop.has(k.toLowerCase())) out[k] = String(v);
+                }
+              }
+            } catch {}
+            if (defaultCt && !out["content-type"] && !out["Content-Type"]) out["content-type"] = defaultCt;
+            return out;
+          };
+
+          const bardArchivedCtx = (saved, excludeIds) => {
+            const rawMsgs = Array.isArray(saved?.chat_messages) && saved.chat_messages.length
+              ? saved.chat_messages
+              : (Array.isArray(saved?.messages) ? saved.messages : []);
+            const lines = [];
+            for (const m of rawMsgs) {
+              if (!m) continue;
+              if (excludeIds && m.uuid && excludeIds.has(m.uuid)) continue;
+              const isHuman = m.sender === "human" || m.role === "user";
+              let rawTxt = typeof m.text === "string" ? m.text : "";
+              if (!rawTxt && Array.isArray(m.content)) {
+                rawTxt = m.content.map((b) => (b && b.type === "text" && typeof b.text === "string" ? b.text : "")).filter(Boolean).join("\\n");
+              }
+              rawTxt = rawTxt.trim();
+              if (!rawTxt || rawTxt.startsWith("FORMA_TOOL_RESULT ")) continue;
+              const clean = isHuman ? stripFormaInjected(rawTxt) : rawTxt;
+              if (!clean) continue;
+              lines.push((isHuman ? "User: " : "Assistant: ") + clean.slice(0, 2000));
+            }
+            const recent = lines.slice(-12);
+            let joined = recent.join("\\n");
+            while (joined.length > 20000 && recent.length > 2) {
+              recent.shift();
+              joined = recent.join("\\n");
+            }
+            return joined;
+          };
+
+          const checkBardRateLimitText = (status, textSnippet) => {
+            if (status === 429) {
+              bridge("onRateLimited", { status: 429, detail: String(textSnippet || "").slice(0, 300) });
+              return true;
+            }
+            if (/rate_limit|resource_exhausted|MESSAGE_LIMIT_STATUS_LIMITED|exceeded your|usage limit/i.test(String(textSnippet || ""))) {
+              bridge("onRateLimited", { status: status || 429, detail: String(textSnippet || "").slice(0, 300) });
+              return true;
+            }
+            return false;
+          };
+
+          const rebuildPerformBytes = (baseRootFields, targetConvUuid, promptText, modelId, optUserId, optAssistId, optParentId, seqNum, dropParent) => {
+            let rootF = baseRootFields.map((f) => ({ ...f }));
+            const ctxF = pbGetLast(rootF, 1);
+            if (ctxF) {
+              let cSub = pbDecodeFields(ctxF.data);
+              const sessF = pbGetLast(cSub, 1);
+              if (sessF) {
+                let sSub = pbDecodeFields(sessF.data);
+                if (seqNum !== null && seqNum !== undefined) sSub = pbReplaceTag(sSub, 2, pbVar(2, seqNum));
+                cSub = pbReplaceTag(cSub, 1, pbMsg(1, sSub));
+              }
+              if (targetConvUuid) cSub = pbReplaceTag(cSub, 2, pbStr(2, targetConvUuid));
+              if (optUserId || optAssistId) {
+                const nonce = new Uint8Array(32);
+                crypto.getRandomValues(nonce);
+                cSub = pbReplaceTag(cSub, 15, pbBytes(15, nonce));
+              }
+              rootF = pbReplaceTag(rootF, 1, pbMsg(1, cSub));
+            }
+            const sendF = pbGetLast(rootF, 2);
+            if (sendF && (promptText !== undefined || modelId !== undefined || optUserId || optAssistId || dropParent)) {
+              let mSub = pbDecodeFields(sendF.data);
+              if (optUserId) mSub = pbReplaceTag(mSub, 1, pbStr(1, optUserId));
+              if (optAssistId) mSub = pbReplaceTag(mSub, 2, pbStr(2, optAssistId));
+              if (promptText !== undefined && promptText !== null) mSub = pbReplaceTag(mSub, 3, pbStr(3, promptText));
+              if (dropParent) mSub = pbReplaceTag(mSub, 5, null);
+              else if (optParentId) mSub = pbReplaceTag(mSub, 5, pbStr(5, optParentId));
+              if (modelId !== undefined) {
+                const stF = pbGetLast(mSub, 7);
+                let stSub = stF ? pbDecodeFields(stF.data) : [];
+                if (modelId) stSub = pbReplaceTag(stSub, 2, pbStr(2, modelId));
+                else stSub = pbReplaceTag(stSub, 2, null);
+                mSub = pbReplaceTag(mSub, 7, pbMsg(7, stSub));
+              }
+              rootF = pbReplaceTag(rootF, 2, pbMsg(2, mSub));
+            }
+            return pbEncodeFields(rootF);
+          };
+
+          if (bardOp === "PerformAction" && reqBytes) {
+            let rootFields = [];
+            try { rootFields = pbDecodeFields(reqBytes); } catch {}
+            const ctxField = pbGetLast(rootFields, 1);
+            const ctxFields = ctxField ? pbDecodeFields(ctxField.data) : [];
+            const oldUuid = pbReadStr(pbGetLast(ctxFields, 2));
+            const sendField = pbGetLast(rootFields, 2);
+            const sendFields = sendField ? pbDecodeFields(sendField.data) : null;
+
+            let sessSeq = 1;
+            const sessField = pbGetLast(ctxFields, 1);
+            if (sessField) {
+              const sessSub = pbDecodeFields(sessField.data);
+              const seqF = pbGetLast(sessSub, 2);
+              if (seqF && seqF.varint !== undefined) sessSeq = Number(seqF.varint);
+            }
+
+            const isSendMsg = Boolean(sendFields && pbReadStr(pbGetLast(sendFields, 1)) && pbGetLast(sendFields, 3));
+            if (!isSendMsg) {
+              const activeOrgUuid = await findCurrentOrgUuid(null);
+              let aliasUuid = oldUuid ? bardAliasToCanonical.get(oldUuid) : null;
+              if (!aliasUuid && oldUuid && activeOrgUuid) {
+                try {
+                  const al = await bridge("getAlias", { orgUuid: activeOrgUuid, oldUuid });
+                  if (al && al.newUuid) aliasUuid = al.newUuid;
+                } catch {}
+              }
+              if (aliasUuid && oldUuid) {
+                bardAliasToCanonical.set(oldUuid, aliasUuid);
+                bardCanonicalToOld.set(aliasUuid, oldUuid);
+              }
+              const sendHdrs = bardCopyHeaders(curInit.headers, "application/proto");
+              const sendBody = (aliasUuid && aliasUuid !== oldUuid)
+                ? rebuildPerformBytes(rootFields, aliasUuid)
+                : reqBytes;
+              const touchRes = await origFetch(pathname, { ...curInit, headers: sendHdrs, body: sendBody });
+              if (!touchRes.ok && oldUuid) {
+                const saved = (await bridge("get", oldUuid, 5000)) || savedConvCache.get(oldUuid);
+                if (saved) {
+                  bridge("log", { msg: "[bard] touch-synth", data: { oldUuid, status: touchRes.status } });
+                  return new Response(new Uint8Array([0x30, 0x01]), {
+                    status: 200,
+                    statusText: "OK",
+                    headers: { "content-type": "application/proto" },
+                  });
+                }
+              }
+              return touchRes;
+            }
+
+            const userMsgId = pbReadStr(pbGetLast(sendFields, 1));
+            const assistMsgId = pbReadStr(pbGetLast(sendFields, 2));
+            const rawPrompt = pbReadStr(pbGetLast(sendFields, 3));
+            const isToolResult = String(rawPrompt || "").trimStart().startsWith("FORMA_TOOL_RESULT ");
+
+            // Register pending state synchronously BEFORE awaits so concurrent StreamTimeline sees it immediately
+            const existingState = (oldUuid && bardConvState.get(oldUuid)) || {
+              oldUuid,
+              activeConvUuid: oldUuid,
+              expectedAssistIds: new Set(),
+              expectedUserIds: new Set(),
+              handledAssistIds: new Set(),
+              knownServerIds: new Set(),
+              totalSteps: 0,
+              recoveryTries: 0,
+              expectingReflection: false,
+            };
+            if (assistMsgId && assistMsgId !== ROOT_MSG_UUID) existingState.expectedAssistIds.add(assistMsgId);
+            if (userMsgId) existingState.expectedUserIds.add(userMsgId);
+            existingState.baseRootFields = rootFields;
+            existingState.lastSeq = Math.max(existingState.lastSeq || 0, sessSeq);
+            existingState.reqHeaders = bardCopyHeaders(curInit.headers, "application/proto");
+            existingState.rebuildFn = rebuildPerformBytes;
+            if (oldUuid) bardConvState.set(oldUuid, existingState);
+
+            const activeOrgUuid = await findCurrentOrgUuid(null);
+            let aliasUuid = oldUuid ? bardAliasToCanonical.get(oldUuid) : null;
+            if (!aliasUuid && oldUuid && activeOrgUuid) {
+              try {
+                const al = await bridge("getAlias", { orgUuid: activeOrgUuid, oldUuid });
+                if (al && al.newUuid) aliasUuid = al.newUuid;
+              } catch {}
+            }
+            if (aliasUuid && oldUuid) {
+              bardAliasToCanonical.set(oldUuid, aliasUuid);
+              bardCanonicalToOld.set(aliasUuid, oldUuid);
+            }
+
+            let agentCtx = null;
+            if (!isToolResult) {
+              agentCtx = await bridge("agentPromptHeader", null, 6000).catch(() => null);
+              if (!agentCtx || !agentCtx.header) {
+                await new Promise((r) => setTimeout(r, 250));
+                agentCtx = (await bridge("agentPromptHeader", null, 6000).catch(() => null)) || lastAgentCtx;
+              }
+              if (agentCtx && agentCtx.header) {
+                lastAgentCtx = agentCtx;
+                if (!pbGetLast(sendFields, 5) && oldUuid) bridge("agentResetShell", oldUuid);
+              }
+            }
+            const modelPolicy = await formaPolicy();
+            const forcedModel = modelPolicy && validModelId(modelPolicy.model) ? modelPolicy.model : "";
+            const modelChain = modelFallbackChain(modelPolicy);
+
+            let activeConvUuid = aliasUuid || oldUuid;
+            existingState.activeConvUuid = activeConvUuid;
+            existingState.agentCtx = agentCtx;
+            existingState.policy = modelPolicy;
+            existingState.forcedModel = forcedModel;
+            if (activeConvUuid) bardConvState.set(activeConvUuid, existingState);
+
+            let finalPrompt = rawPrompt;
+            let sentHeaderThisTurn = false;
+            if (!isToolResult && agentCtx && agentCtx.header && !String(rawPrompt).includes("[FORMA_CONTEXT]")) {
+              finalPrompt = agentCtx.header + "\\n\\n" + stripFormaInjected(rawPrompt);
+              sentHeaderThisTurn = true;
+            }
+            if (aliasUuid && !isToolResult && !sentArchivedCtxConvs.has(aliasUuid)) {
+              const saved = (oldUuid && ((await bridge("get", oldUuid, 5000)) || savedConvCache.get(oldUuid))) || null;
+              const missingCtx = saved ? bardArchivedCtx(saved, existingState.knownServerIds) : "";
+              if (missingCtx) {
+                const cleanCur = stripFormaInjected(finalPrompt);
+                const hdr = agentCtx && agentCtx.header && !sentHeaderConvs.has(aliasUuid) ? agentCtx.header + "\\n\\n" : "";
+                if (hdr) sentHeaderThisTurn = true;
+                finalPrompt = hdr + "[Continued from archived chat — earlier messages from this conversation:]\\n" + missingCtx + "\\n\\n[Current message]\\n" + cleanCur;
+              }
+              sentArchivedCtxConvs.add(aliasUuid);
+            }
+
+            const origStField = pbGetLast(sendFields, 7);
+            const origModelField = origStField ? pbGetLast(pbDecodeFields(origStField.data), 2) : null;
+            const initialModel = forcedModel || (origModelField ? pbReadStr(origModelField) : undefined);
+
+            const postPerform = async (targetUuid, promptStr, modelId, dropParent) => {
+              const payload = rebuildPerformBytes(rootFields, targetUuid, promptStr, modelId, null, null, null, existingState.lastSeq, dropParent);
+              return origFetch(pathname, {
+                method: "POST",
+                credentials: curInit.credentials || "include",
+                headers: existingState.reqHeaders,
+                body: payload,
+                signal: curInit.signal,
+              });
+            };
+
+            let res = await postPerform(activeConvUuid, finalPrompt, initialModel, false);
+            if (!res.ok && forcedModel && (res.status === 400 || res.status === 403 || res.status === 422)) {
+              for (const nextModel of modelChain) {
+                bridge("log", { msg: "[bard] model-retry", data: { model: nextModel || "(default)", status: res.status } });
+                res = await postPerform(activeConvUuid, finalPrompt, nextModel, false);
+                if (res && res.ok) {
+                  existingState.forcedModel = nextModel;
+                  break;
+                }
+              }
+            }
+
+            if (!res.ok && !aliasUuid && oldUuid && !isToolResult) {
+              const errPeek = await res.clone().text().catch(() => "");
+              const saved = (await bridge("get", oldUuid, 5000)) || savedConvCache.get(oldUuid);
+              if (saved && (res.status === 400 || res.status === 403 || res.status === 404 || res.status === 410 || /not_found/i.test(errPeek))) {
+                const newUuid = crypto.randomUUID();
+                if (activeOrgUuid) {
+                  try {
+                    await origFetch("/api/organizations/" + activeOrgUuid + "/chat_conversations", {
+                      method: "POST",
+                      credentials: "include",
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify({ uuid: newUuid, name: saved?.name && saved.name !== "Untitled" ? saved.name : "Continued chat" }),
+                    });
+                  } catch {}
+                  await bridge("setAlias", { orgUuid: activeOrgUuid, oldUuid, newUuid }).catch(() => {});
+                }
+                aliasUuid = newUuid;
+                activeConvUuid = newUuid;
+                bardAliasToCanonical.set(oldUuid, newUuid);
+                bardCanonicalToOld.set(newUuid, oldUuid);
+                existingState.activeConvUuid = newUuid;
+                bardConvState.set(newUuid, existingState);
+                sentArchivedCtxConvs.add(newUuid);
+
+                const ctxBlock = bardArchivedCtx(saved, null);
+                const cleanUser = stripFormaInjected(rawPrompt);
+                const hdr = agentCtx && agentCtx.header ? agentCtx.header + "\\n\\n" : "";
+                sentHeaderThisTurn = Boolean(hdr);
+                const clonePrompt = ctxBlock
+                  ? hdr + "[FORMA_CONTEXT]\\nPrior conversation transcript:\\n" + ctxBlock + "\\n[/FORMA_CONTEXT]\\n\\n" + cleanUser
+                  : hdr + cleanUser;
+                bridge("log", { msg: "[bard] clone-send", data: { oldUuid, newUuid, ctxLen: ctxBlock.length } });
+                res = await postPerform(newUuid, clonePrompt, existingState.forcedModel || initialModel, true);
+                if (res.ok) {
+                  try {
+                    window.dispatchEvent(new CustomEvent("forma:bard-alias", { detail: { oldUuid, newUuid } }));
+                  } catch {}
+                }
+              }
+            }
+
+            if (res && res.ok) {
+              if (sentHeaderThisTurn) {
+                if (oldUuid) sentHeaderConvs.add(oldUuid);
+                if (activeConvUuid) sentHeaderConvs.add(activeConvUuid);
+              }
+              existingState.lastSentPromptLen = finalPrompt.length;
+              bridge("log", { msg: "[bard] send-ok", data: { oldUuid, activeConvUuid, aliased: Boolean(aliasUuid), seq: existingState.lastSeq, hasAgent: Boolean(agentCtx) } });
+            } else if (res) {
+              const errTxt = await res.clone().text().catch(() => "");
+              bridge("log", { msg: "[bard] send-err", data: { status: res.status, oldUuid, detail: errTxt.slice(0, 180) } });
+              checkBardRateLimitText(res.status, errTxt);
+            }
+            return res;
+          }
+
+          if (bardOp === "ReadConversation" && reqBytes) {
+            let reqFields = [];
+            try { reqFields = pbDecodeFields(reqBytes); } catch {}
+            const oldUuid = pbReadStr(pbGetLast(reqFields, 1));
+            const activeOrgUuid = await findCurrentOrgUuid(null);
+            let aliasUuid = oldUuid ? bardAliasToCanonical.get(oldUuid) : null;
+            if (!aliasUuid && oldUuid && activeOrgUuid) {
+              try {
+                const al = await bridge("getAlias", { orgUuid: activeOrgUuid, oldUuid });
+                if (al && al.newUuid) aliasUuid = al.newUuid;
+              } catch {}
+            }
+            const sendBytes = aliasUuid && aliasUuid !== oldUuid
+              ? pbEncodeFields(pbReplaceTag(reqFields, 1, pbStr(1, aliasUuid)))
+              : reqBytes;
+            const res = await origFetch(pathname, {
+              method: "POST",
+              credentials: curInit.credentials || "include",
+              headers: bardCopyHeaders(curInit.headers, "application/proto"),
+              body: sendBytes,
+              signal: curInit.signal,
+            });
+            if (res.ok) {
+              return res;
+            }
+            if (oldUuid) {
+              const saved = (await bridge("get", oldUuid, 5000)) || savedConvCache.get(oldUuid);
+              if (saved && (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410)) {
+                const synthRead = bardBuildReadConversationResponseBytes(saved, oldUuid, activeOrgUuid);
+                bridge("log", { msg: "[bard] read-synth", data: { oldUuid, msgs: (saved.chat_messages || saved.messages || []).length, bytes: synthRead.length } });
+                return new Response(synthRead, {
+                  status: 200,
+                  statusText: "OK",
+                  headers: { "content-type": "application/proto" },
+                });
+              }
+            }
+            return res;
+          }
+
+          if (bardOp === "StreamTimeline" && reqBytes) {
+            let reqFields = [];
+            try {
+              const reqEnv = connectDrainFrames(reqBytes);
+              const reqPayload = reqEnv.frames.length ? reqEnv.frames[0].payload : reqBytes;
+              reqFields = pbDecodeFields(reqPayload);
+            } catch {}
+            const oldUuid = pbReadStr(pbGetLast(reqFields, 1));
+            const activeOrgUuid = await findCurrentOrgUuid(null);
+            let aliasUuid = oldUuid ? bardAliasToCanonical.get(oldUuid) : null;
+            if (!aliasUuid && oldUuid && activeOrgUuid) {
+              try {
+                const al = await bridge("getAlias", { orgUuid: activeOrgUuid, oldUuid });
+                if (al && al.newUuid) aliasUuid = al.newUuid;
+              } catch {}
+            }
+            if (aliasUuid && oldUuid) {
+              bardAliasToCanonical.set(oldUuid, aliasUuid);
+              bardCanonicalToOld.set(aliasUuid, oldUuid);
+            }
+            const makeStreamInit = (uuidToQuery) => {
+              const hdrs = bardCopyHeaders(curInit.headers, "application/connect+proto");
+              const modBytes = uuidToQuery && uuidToQuery !== oldUuid
+                ? connectPackFrame(0x00, pbEncodeFields(pbReplaceTag(reqFields, 1, pbStr(1, uuidToQuery))))
+                : reqBytes;
+              return {
+                method: "POST",
+                credentials: curInit.credentials || "include",
+                headers: hdrs,
+                body: modBytes,
+                signal: curInit.signal,
+              };
+            };
+
+            const firstRes = await origFetch(pathname, makeStreamInit(aliasUuid || oldUuid));
+            if (!firstRes.ok || !firstRes.body) {
+              if (oldUuid) {
+                const saved = (await bridge("get", oldUuid, 5000)) || savedConvCache.get(oldUuid);
+                if (saved && (firstRes.status === 400 || firstRes.status === 403 || firstRes.status === 404 || firstRes.status === 410)) {
+                  const frame0 = connectPackFrame(0x00, bardBuildTimelineResponseBytes(saved, oldUuid, activeOrgUuid));
+                  const tr0 = connectPackFrame(0x02, pbTxtEnc.encode('{"metadata":{"Stream-Close-Reason":["cadence"]}}'));
+                  return new Response(pbConcat([frame0, tr0]), {
+                    status: 200,
+                    statusText: "OK",
+                    headers: { "content-type": "application/connect+proto" },
+                  });
+                }
+              }
+              return firstRes;
+            }
+
+            const getState = () => (oldUuid && bardConvState.get(oldUuid)) || (aliasUuid && bardConvState.get(aliasUuid)) || null;
+            const trackers = new Map();
+            const dgrpToMsg = new Map();
+            const msgInfo = new Map();
+            const blockTexts = new Map();
+            const blockOwner = new Map();
+            const msgBlockOrder = new Map();
+            const blockVisState = new Map();
+
+            const filterAssistVisibleDelta = (cbId, newRawChunk, isEnd) => {
+              let vs = blockVisState.get(cbId);
+              if (!vs) {
+                vs = { raw: "", emittedLen: 0, inFence: false, cursor: 0 };
+                blockVisState.set(cbId, vs);
+              }
+              if (newRawChunk) vs.raw += newRawChunk;
+              const openTick = FENCE + "forma-tool";
+              let out = "";
+              while (vs.cursor < vs.raw.length) {
+                if (!vs.inFence) {
+                  const idx = vs.raw.indexOf(openTick, vs.cursor);
+                  if (idx < 0) {
+                    const safeEnd = isEnd ? vs.raw.length : safeLen(vs.raw, openTick);
+                    if (safeEnd > vs.cursor) {
+                      out += vs.raw.slice(vs.cursor, safeEnd);
+                      vs.cursor = safeEnd;
+                    }
+                    break;
+                  }
+                  if (idx > vs.cursor) {
+                    out += vs.raw.slice(vs.cursor, idx);
+                  }
+                  vs.inFence = true;
+                  vs.cursor = idx + openTick.length;
+                } else {
+                  const closeIdx = vs.raw.indexOf(FENCE, vs.cursor);
+                  if (closeIdx < 0) break;
+                  vs.inFence = false;
+                  let afterClose = closeIdx + FENCE.length;
+                  while (afterClose < vs.raw.length && (vs.raw[afterClose] === "\\n" || vs.raw[afterClose] === "\\r")) afterClose++;
+                  vs.cursor = afterClose;
+                }
+              }
+              return out;
+            };
+
+            const stripToolsOnly = (txt) => {
+              const s = String(txt || "");
+              const openTick = FENCE + "forma-tool";
+              if (!s.includes(openTick)) return s;
+              let out = "";
+              let cur = 0;
+              while (cur < s.length) {
+                const idx = s.indexOf(openTick, cur);
+                if (idx < 0) { out += s.slice(cur); break; }
+                out += s.slice(cur, idx);
+                const closeIdx = s.indexOf(FENCE, idx + openTick.length);
+                if (closeIdx < 0) break;
+                cur = closeIdx + FENCE.length;
+                while (cur < s.length && (s[cur] === "\\n" || s[cur] === "\\r")) cur++;
+              }
+              return out;
+            };
+
+            const ensureTracker = (assistId, st) => {
+              let tt = trackers.get(assistId);
+              if (!tt) {
+                tt = {
+                  assistId,
+                  turnRaw: "",
+                  streamToolCursor: 0,
+                  lastDraftEmitAt: 0,
+                  fenceCut: -1,
+                  dispatchedIds: new Set(),
+                  dispatchedTools: [],
+                  streamOutcomes: [],
+                  streamStepCount: (st && st.totalSteps) || 0,
+                  streamMilestone: false,
+                  streamPauseInput: false,
+                  streamSummaryEveryN: Math.min(10, Math.max(1, Number(st && st.agentCtx && st.agentCtx.summaryEveryN) || 5)),
+                  inFlightChain: Promise.resolve(),
+                  anyToolsRan: false,
+                  lastBatchExecuted: [],
+                };
+                trackers.set(assistId, tt);
+              }
+              return tt;
+            };
+
+            const scanBardTools = (tt, activeConvId) => {
+              while (tt.dispatchedTools.length < 12) {
+                const hit = findNextToolFence(tt.turnRaw, tt.streamToolCursor);
+                if (!hit) break;
+                if (tt.fenceCut < 0 || hit.start < tt.fenceCut) tt.fenceCut = hit.start;
+                if (hit.jsonStart < 0) {
+                  const now0 = Date.now();
+                  if (now0 - tt.lastDraftEmitAt >= 65) {
+                    tt.lastDraftEmitAt = now0;
+                    window.postMessage({ __formaStreamState: { state: "draft-tool", chatId: activeConvId, draft: { name: "tool", target: "", codePreview: "", linesCount: 0, charsCount: 0 } } }, "*");
+                  }
+                  break;
+                }
+                const endIdx = scanJsonObjectEnd(tt.turnRaw, hit.jsonStart);
+                if (endIdx < 0) {
+                  const nowMs = Date.now();
+                  if (nowMs - tt.lastDraftEmitAt >= 45) {
+                    tt.lastDraftEmitAt = nowMs;
+                    const draft = extractPartialToolDraft(tt.turnRaw.slice(hit.jsonStart));
+                    if (draft) {
+                      window.postMessage({ __formaStreamState: { state: "draft-tool", chatId: activeConvId, draft } }, "*");
+                    }
+                  }
+                  break;
+                }
+                try {
+                  const val = JSON.parse(tt.turnRaw.slice(hit.jsonStart, endIdx + 1));
+                  if (val && isKnownToolName(val.name)) {
+                    const obj = {
+                      id: typeof val.id === "string" && val.id ? val.id : "t_" + tt.dispatchedTools.length + "_" + Date.now(),
+                      name: val.name,
+                      arguments: val.arguments && typeof val.arguments === "object" ? val.arguments : (val.args && typeof val.args === "object" ? val.args : {}),
+                    };
+                    if (!tt.dispatchedIds.has(obj.id)) {
+                      tt.dispatchedIds.add(obj.id);
+                      tt.dispatchedTools.push(obj);
+                      tt.inFlightChain = tt.inFlightChain.then(async () => {
+                        if (curInit.signal && curInit.signal.aborted) return;
+                        window.postMessage({ __formaStreamState: { state: "tool", chatId: activeConvId } }, "*");
+                        const exec = await bridge("agentExec", { tools: [obj], chatId: activeConvId }, 130000);
+                        if (exec && exec.ok) {
+                          if (Array.isArray(exec.outcomes)) {
+                            tt.streamOutcomes.push(...exec.outcomes);
+                            for (const o of exec.outcomes) {
+                              tt.anyToolsRan = true;
+                              tt.lastBatchExecuted.push({ name: obj.name, args: obj.arguments || {}, outcome: o });
+                            }
+                          }
+                          if (exec.stepCount) tt.streamStepCount = exec.stepCount;
+                          if (exec.hitMilestone) tt.streamMilestone = true;
+                          if (exec.pauseForInput) tt.streamPauseInput = true;
+                          if (exec.summaryEveryN) tt.streamSummaryEveryN = Math.min(10, Math.max(1, Number(exec.summaryEveryN) || tt.streamSummaryEveryN));
+                          if (exec.batchSummary) window.postMessage({ __formaBatchSummary: exec.batchSummary }, "*");
+                        } else {
+                          const errOut = { id: obj.id, name: obj.name, ok: false, error: exec?.error || "execution failed" };
+                          tt.streamOutcomes.push(errOut);
+                          tt.anyToolsRan = true;
+                          tt.lastBatchExecuted.push({ name: obj.name, args: obj.arguments || {}, outcome: errOut });
+                        }
+                      });
+                    }
+                  }
+                } catch {}
+                tt.streamToolCursor = consumeClosingFence(tt.turnRaw, endIdx + 1);
+              }
+            };
+
+            const wrappedBardStream = new ReadableStream({
+              async start(controller) {
+                let curRes = firstRes;
+                let emittedData = false;
+                let pendingFollowUp = false;
+                let lastTrailerPayload = null;
+                let activeTurnTurns = 0;
+
+                const sendPerformFollowUp = async (st, parentAssistId, promptText) => {
+                  if (!st || !st.baseRootFields || !st.rebuildFn) return false;
+                  const nextUserId = crypto.randomUUID();
+                  const nextAssistId = crypto.randomUUID();
+                  bardSyntheticUserIds.add(nextUserId);
+                  st.expectedUserIds.add(nextUserId);
+                  st.expectedAssistIds.add(nextAssistId);
+                  st.lastSeq = (st.lastSeq || 1) + 1;
+                  const targetUuid = bardAliasToCanonical.get(oldUuid) || st.activeConvUuid || oldUuid;
+                  const payload = st.rebuildFn(
+                    st.baseRootFields,
+                    targetUuid,
+                    promptText,
+                    st.forcedModel || undefined,
+                    nextUserId,
+                    nextAssistId,
+                    parentAssistId,
+                    st.lastSeq,
+                    false
+                  );
+                  for (let attempt = 0; attempt < 5; attempt++) {
+                    if (curInit.signal && curInit.signal.aborted) return false;
+                    const nRes = await origFetch("/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/PerformAction", {
+                      method: "POST",
+                      credentials: curInit.credentials || "include",
+                      headers: st.reqHeaders || bardCopyHeaders(curInit.headers, "application/proto"),
+                      body: payload,
+                      signal: curInit.signal,
+                    });
+                    if (nRes.ok) {
+                      bridge("log", { msg: "[bard] cont-ok", data: { attempt, seq: st.lastSeq, parent: parentAssistId.slice(0, 8), nextAssist: nextAssistId.slice(0, 8) } });
+                      return true;
+                    }
+                    const errTxt = await nRes.clone().text().catch(() => "");
+                    bridge("log", { msg: "[bard] cont-retry", data: { status: nRes.status, attempt, err: errTxt.slice(0, 140) } });
+                    if (nRes.status === 429) checkBardRateLimitText(429, errTxt);
+                    if (nRes.status === 400 || nRes.status === 409 || nRes.status === 422 || nRes.status === 423 || nRes.status === 429) {
+                      if ((nRes.status === 400 || nRes.status === 422) && st.forcedModel) st.forcedModel = "";
+                      await new Promise((r) => setTimeout(r, 280 * (attempt + 1)));
+                      continue;
+                    }
+                    return false;
+                  }
+                  return false;
+                };
+
+                try {
+                  while (curRes && curRes.body) {
+                    const reader = curRes.body.getReader();
+                    let buf = new Uint8Array(0);
+                    let sawNotFoundFallback = false;
+                    pendingFollowUp = false;
+
+                    while (true) {
+                      const { value, done } = await reader.read();
+                      if (done) break;
+                      if (value && value.length) {
+                        buf = pbConcat([buf, value]);
+                      }
+                      const drained = connectDrainFrames(buf);
+                      buf = drained.rest;
+                      for (let frame of drained.frames) {
+                        if ((frame.flags & 0x01) && typeof DecompressionStream !== "undefined") {
+                          try {
+                            const ds = new DecompressionStream("gzip");
+                            const ab = await new Response(new Response(frame.payload).body.pipeThrough(ds)).arrayBuffer();
+                            frame = { flags: frame.flags & ~0x01, payload: new Uint8Array(ab) };
+                          } catch {}
+                        }
+                        if (frame.flags === 0x02) {
+                          lastTrailerPayload = frame.payload;
+                          let trJson = null;
+                          try { trJson = JSON.parse(pbTxtDec.decode(frame.payload)); } catch {}
+                          if (!emittedData && trJson && trJson.error && trJson.error.code === "not_found" && oldUuid) {
+                            const saved = (await bridge("get", oldUuid, 5000)) || savedConvCache.get(oldUuid);
+                            if (saved) {
+                              bridge("log", { msg: "[bard] timeline-synth", data: { oldUuid, msgs: (saved.chat_messages || saved.messages || []).length } });
+                              const synthBytes = bardBuildTimelineResponseBytes(saved, oldUuid, activeOrgUuid);
+                              controller.enqueue(connectPackFrame(0x00, synthBytes));
+                              // Hold the synthesized stream gently with heartbeats so React treats it as an open live stream (no "Keine Verbindung" retry loop)
+                              let wokeByAlias = false;
+                              await new Promise((resolveWait) => {
+                                let hbCount = 0;
+                                const onAbort = () => cleanup(false);
+                                const onAlias = (ev) => {
+                                  if (ev && ev.detail && ev.detail.oldUuid === oldUuid) cleanup(true);
+                                };
+                                const cleanup = (aliased) => {
+                                  wokeByAlias = Boolean(aliased);
+                                  clearInterval(hbTimer);
+                                  if (curInit.signal) curInit.signal.removeEventListener("abort", onAbort);
+                                  window.removeEventListener("forma:bard-alias", onAlias);
+                                  resolveWait();
+                                };
+                                const hbTimer = setInterval(() => {
+                                  if (curInit.signal && curInit.signal.aborted) { cleanup(false); return; }
+                                  hbCount += 1;
+                                  if (hbCount > 6) { cleanup(false); return; }
+                                  try {
+                                    const hbBytes = pbEncodeFields([pbMsg(1, [pbMsg(6, []), pbMsg(10, [pbStr(1, String(Date.now()) + "-0")]), pbVar(11, 1)])]);
+                                    controller.enqueue(connectPackFrame(0x00, hbBytes));
+                                  } catch { cleanup(false); }
+                                }, 4000);
+                                if (curInit.signal) curInit.signal.addEventListener("abort", onAbort, { once: true });
+                                window.addEventListener("forma:bard-alias", onAlias);
+                              });
+                              if (wokeByAlias && bardAliasToCanonical.get(oldUuid)) {
+                                pendingFollowUp = true;
+                                emittedData = true;
+                                sawNotFoundFallback = false;
+                                break;
+                              }
+                              controller.enqueue(connectPackFrame(0x02, pbTxtEnc.encode('{"metadata":{"Stream-Close-Reason":["cadence"]}}')));
+                              sawNotFoundFallback = true;
+                              break;
+                            }
+                          }
+                          if (trJson && trJson.error) {
+                            checkBardRateLimitText(0, JSON.stringify(trJson.error));
+                          }
+                          continue;
+                        }
+                        if (frame.flags !== 0x00) {
+                          controller.enqueue(connectPackFrame(frame.flags, frame.payload));
+                          continue;
+                        }
+
+                        emittedData = true;
+                        let st = getState();
+                        let outPayload = frame.payload;
+                        let mutated = false;
+                        let respFields = [];
+                        let settledAssistIds = [];
+                        let settledConvStatus = 0;
+
+                        try {
+                          respFields = pbDecodeFields(frame.payload);
+                        } catch {
+                          respFields = [];
+                        }
+
+                        const evtField = pbGetLast(respFields, 1);
+                        if (evtField) {
+                          const evtFields = pbDecodeFields(evtField.data);
+                          const curAlias = (oldUuid && bardAliasToCanonical.get(oldUuid)) || aliasUuid;
+                          const isAliased = Boolean(curAlias && oldUuid && curAlias !== oldUuid);
+                          const newEvtFields = [];
+                          const touchedAssistIds = new Set();
+
+                          for (const ef of evtFields) {
+                            if (ef.tag === 2) {
+                              // ContentBlockDelta: { 1: cblkId, 2: textDelta, 6: thinkDelta }
+                              const dSub = pbDecodeFields(ef.data);
+                              const cbId = pbReadStr(pbGetLast(dSub, 1));
+                              const txtDeltaF = pbGetLast(dSub, 2);
+                              const deltaTxt = txtDeltaF ? pbReadStr(txtDeltaF) : null;
+                              const ownerId = cbId ? (blockOwner.get(cbId) || "") : "";
+                              if (cbId && deltaTxt !== null) {
+                                blockTexts.set(cbId, (blockTexts.get(cbId) || "") + deltaTxt);
+                                if (st && st.agentCtx && ownerId && st.expectedAssistIds.has(ownerId) && !st.handledAssistIds.has(ownerId)) {
+                                  touchedAssistIds.add(ownerId);
+                                  const cleanDelta = filterAssistVisibleDelta(cbId, deltaTxt, false);
+                                  if (cleanDelta !== deltaTxt) {
+                                    newEvtFields.push(pbMsg(2, pbReplaceTag(dSub, 2, pbStr(2, cleanDelta))));
+                                    mutated = true;
+                                    continue;
+                                  }
+                                }
+                              }
+                              newEvtFields.push(ef);
+                              continue;
+                            }
+
+                            if (ef.tag !== 1) {
+                              newEvtFields.push(ef);
+                              continue;
+                            }
+
+                            // ConversationUpdate inside TimelineEvent
+                            let updFields = pbDecodeFields(ef.data);
+                            let updMutated = false;
+                            const isReplaceAll = Boolean(pbGetLast(updFields, 1)?.varint);
+                            const convField = pbGetLast(updFields, 2);
+                            let convSub = convField ? pbDecodeFields(convField.data) : null;
+                            const cStatus = convSub ? Number(pbGetLast(convSub, 3)?.varint || 0) : 0;
+                            if (cStatus) settledConvStatus = cStatus;
+
+                            for (const df of pbGetAll(updFields, 4)) {
+                              const sub = pbDecodeFields(df.data);
+                              const dgId = pbReadStr(pbGetLast(sub, 1));
+                              const mId = pbReadStr(pbGetLast(sub, 2));
+                              if (dgId && mId) dgrpToMsg.set(dgId, mId);
+                            }
+                            for (const mf of pbGetAll(updFields, 3)) {
+                              const sub = pbDecodeFields(mf.data);
+                              const mId = pbReadStr(pbGetLast(sub, 1));
+                              const role = Number(pbGetLast(sub, 3)?.varint || 0);
+                              const isComplete = Boolean(pbGetLast(sub, 6)?.varint);
+                              const stopReason = Number(pbGetLast(sub, 7)?.varint || 0);
+                              const parentId = pbReadStr(pbGetLast(sub, 11));
+                              if (mId) {
+                                msgInfo.set(mId, { role, isComplete, stopReason, parentId });
+                                if (st) st.knownServerIds.add(mId);
+                                if (role === 2 && st && st.expectedAssistIds.has(mId) && !st.handledAssistIds.has(mId)) {
+                                  if (isComplete || stopReason > 0) settledAssistIds.push(mId);
+                                }
+                              }
+                            }
+
+                            const droppedMsgIds = new Set();
+                            const droppedDgrpIds = new Set();
+                            const parentRemap = new Map();
+                            const rewrittenBlocks = [];
+
+                            for (const cf of pbGetAll(updFields, 5)) {
+                              const sub = pbDecodeFields(cf.data);
+                              const cbId = pbReadStr(pbGetLast(sub, 1));
+                              const dgId = pbReadStr(pbGetLast(sub, 2));
+                              const ownerId = dgrpToMsg.get(dgId) || blockOwner.get(cbId) || "";
+                              if (cbId && ownerId) blockOwner.set(cbId, ownerId);
+                              const ownerMeta = ownerId ? msgInfo.get(ownerId) : null;
+                              const role = ownerMeta ? ownerMeta.role : 0;
+                              const txtF = pbGetLast(sub, 9);
+                              const txtVal = txtF ? pbReadStr(txtF) : null;
+                              const blkDone = Boolean(pbGetLast(sub, 4)?.varint);
+
+                              if (role === 1 && ownerId && (bardSyntheticUserIds.has(ownerId) || isSyntheticPromptText(txtVal))) {
+                                droppedMsgIds.add(ownerId);
+                                if (dgId) droppedDgrpIds.add(dgId);
+                                parentRemap.set(ownerId, ownerMeta?.parentId || "");
+                                updMutated = true;
+                                continue;
+                              }
+
+                              if (role === 1 && txtVal !== null && (txtVal.includes("[FORMA_CONTEXT]") || txtVal.startsWith("[Continued from archived chat"))) {
+                                const cleanedUser = stripFormaInjected(txtVal);
+                                if (cleanedUser !== txtVal) {
+                                  rewrittenBlocks.push(pbMsg(5, pbReplaceTag(sub, 9, pbStr(9, cleanedUser))));
+                                  updMutated = true;
+                                  continue;
+                                }
+                              }
+
+                              if (role === 2 && st && st.agentCtx && ownerId && st.expectedAssistIds.has(ownerId) && !st.handledAssistIds.has(ownerId)) {
+                                if (cbId) {
+                                  let order = msgBlockOrder.get(ownerId);
+                                  if (!order) { order = []; msgBlockOrder.set(ownerId, order); }
+                                  if (!order.includes(cbId)) order.push(cbId);
+                                  if (txtVal !== null) {
+                                    const prevTxt = blockTexts.get(cbId) || "";
+                                    if (!prevTxt || txtVal.length >= prevTxt.length) {
+                                      blockTexts.set(cbId, txtVal);
+                                      if (!blockVisState.has(cbId) && txtVal) {
+                                        const cleanInit = filterAssistVisibleDelta(cbId, txtVal, blkDone);
+                                        if (cleanInit !== txtVal) {
+                                          rewrittenBlocks.push(pbMsg(5, pbReplaceTag(sub, 9, pbStr(9, cleanInit))));
+                                          touchedAssistIds.add(ownerId);
+                                          updMutated = true;
+                                          continue;
+                                        }
+                                      }
+                                    }
+                                    const stripped = stripToolsOnly(txtVal);
+                                    if (stripped !== txtVal) {
+                                      rewrittenBlocks.push(pbMsg(5, pbReplaceTag(sub, 9, pbStr(9, stripped))));
+                                      touchedAssistIds.add(ownerId);
+                                      updMutated = true;
+                                      continue;
+                                    }
+                                  }
+                                  touchedAssistIds.add(ownerId);
+                                }
+                              }
+                              rewrittenBlocks.push(cf);
+                            }
+
+                            if (isAliased || updMutated) {
+                              mutated = true;
+                              const newUpd = [];
+                              const savedForSplice = isAliased && isReplaceAll
+                                ? ((oldUuid && ((await bridge("get", oldUuid, 5000)) || savedConvCache.get(oldUuid))) || null)
+                                : null;
+                              const spliceNorm = savedForSplice ? normalizeArchivedConv(savedForSplice, oldUuid, activeOrgUuid) : null;
+                              const spliceMsgs = spliceNorm && Array.isArray(spliceNorm.chat_messages)
+                                ? spliceNorm.chat_messages.filter((m) => m && m.uuid && !msgInfo.has(m.uuid))
+                                : [];
+                              const spliceRecs = spliceMsgs.length ? bardMessageRecordsFromNorm(spliceMsgs, oldUuid) : null;
+
+                              if (convSub) {
+                                let c2 = convSub;
+                                if (isAliased) c2 = pbReplaceTag(c2, 1, pbStr(1, oldUuid));
+                                newUpd.push(pbMsg(2, c2));
+                              }
+                              const nonDroppedMsgs = [];
+                              for (const mf of pbGetAll(updFields, 3)) {
+                                const sub = pbDecodeFields(mf.data);
+                                const mId = pbReadStr(pbGetLast(sub, 1));
+                                if (droppedMsgIds.has(mId)) continue;
+                                let m2 = sub;
+                                if (isAliased) m2 = pbReplaceTag(m2, 2, pbStr(2, oldUuid));
+                                let pId = pbReadStr(pbGetLast(m2, 11));
+                                let hop = 0;
+                                while (pId && parentRemap.has(pId) && hop < 10) { pId = parentRemap.get(pId); hop++; }
+                                if (pId) m2 = pbReplaceTag(m2, 11, pbStr(11, pId));
+                                nonDroppedMsgs.push(pbMsg(3, m2));
+                              }
+                              const keptDgrps = [];
+                              for (const df of pbGetAll(updFields, 4)) {
+                                const sub = pbDecodeFields(df.data);
+                                const dgId = pbReadStr(pbGetLast(sub, 1));
+                                const mId = pbReadStr(pbGetLast(sub, 2));
+                                if (droppedDgrpIds.has(dgId) || droppedMsgIds.has(mId)) continue;
+                                keptDgrps.push(df);
+                              }
+                              for (const f of updFields) {
+                                if (f.tag === 2 || f.tag === 3 || f.tag === 4 || f.tag === 5) continue;
+                                newUpd.push(f);
+                              }
+                              if (spliceRecs) { for (const sm of spliceRecs.msgMsgs) newUpd.push(sm); }
+                              for (const mf of nonDroppedMsgs) newUpd.push(mf);
+                              if (spliceRecs) { for (const sd of spliceRecs.dgrpMsgs) newUpd.push(sd); }
+                              for (const df of keptDgrps) newUpd.push(df);
+                              if (spliceRecs) { for (const sc of spliceRecs.cblkMsgs) newUpd.push(sc); }
+                              for (const cf of rewrittenBlocks) newUpd.push(cf);
+                              newEvtFields.push(pbMsg(1, newUpd));
+                            } else {
+                              newEvtFields.push(ef);
+                            }
+                          }
+
+                          if (st && st.agentCtx) {
+                            for (const aid of touchedAssistIds) {
+                              const order = msgBlockOrder.get(aid) || [];
+                              const fullTxt = order.map((id) => blockTexts.get(id) || "").join("\\n");
+                              const tt = ensureTracker(aid, st);
+                              if (fullTxt.length > tt.turnRaw.length || fullTxt !== tt.turnRaw) {
+                                tt.turnRaw = fullTxt;
+                                window.postMessage({ __formaStreamState: { state: "answering", chatId: st.activeConvUuid || oldUuid } }, "*");
+                                scanBardTools(tt, st.activeConvUuid || oldUuid);
+                              }
+                            }
+                            if (settledConvStatus === 1) {
+                              for (const aid of st.expectedAssistIds) {
+                                if (!st.handledAssistIds.has(aid) && !settledAssistIds.includes(aid) && trackers.has(aid)) {
+                                  settledAssistIds.push(aid);
+                                }
+                              }
+                            }
+                          }
+
+                          if (mutated) {
+                            const newResp = pbReplaceTag(respFields, 1, pbMsg(1, newEvtFields));
+                            outPayload = pbEncodeFields(newResp);
+                          }
+                        }
+
+                        controller.enqueue(connectPackFrame(0x00, outPayload));
+
+                        // Process any settled assistant messages after pushing current visual frame
+                        if (st && st.agentCtx && settledAssistIds.length && activeTurnTurns < 40) {
+                          for (const aid of settledAssistIds) {
+                            if (st.handledAssistIds.has(aid)) continue;
+                            st.handledAssistIds.add(aid);
+                            const tt = trackers.get(aid);
+                            if (!tt) continue;
+
+                            await tt.inFlightChain;
+                            const parsedAll = parseToolCallsPage(tt.turnRaw);
+                            const remaining = parsedAll.filter((t) => !tt.dispatchedIds.has(t.id));
+                            const noCalls = !tt.dispatchedTools.length && !remaining.length;
+
+                            let recoveryPrompt = "";
+                            if (noCalls && !(curInit.signal && curInit.signal.aborted) && st.totalSteps < 160 && st.recoveryTries < 2 && looksLikeRefusal(tt.turnRaw)) {
+                              st.recoveryTries += 1;
+                              bridge("log", { msg: "[bard] recover-refusal", data: { try: st.recoveryTries, sample: String(tt.turnRaw || "").slice(0, 140) } });
+                              recoveryPrompt = await buildRecoveryPrompt(st.activeConvUuid || oldUuid);
+                            }
+
+                            if (noCalls && st.expectingReflection) {
+                              st.expectingReflection = false;
+                              const needResume = tt.turnRaw.includes("[CONTINUE_WORK]");
+                              window.postMessage({ __formaStreamState: { state: "reflected", chatId: st.activeConvUuid || oldUuid } }, "*");
+                              if (needResume && !(curInit.signal && curInit.signal.aborted) && st.totalSteps < 160) {
+                                await new Promise((r) => setTimeout(r, 900));
+                                window.postMessage({ __formaStreamState: { state: "thinking", chatId: st.activeConvUuid || oldUuid } }, "*");
+                                activeTurnTurns += 1;
+                                const sentRef = await sendPerformFollowUp(st, aid, "Checkpoint reflection delivered to the user. Proceed immediately with the next forma-tool step to finish the remaining work.");
+                                if (sentRef) pendingFollowUp = true;
+                              }
+                              continue;
+                            }
+
+                            if (noCalls && !recoveryPrompt) continue;
+                            if (remaining.length) {
+                              window.postMessage({ __formaStreamState: { state: "tool", chatId: st.activeConvUuid || oldUuid } }, "*");
+                              const exec = await bridge("agentExec", { tools: remaining, chatId: st.activeConvUuid || oldUuid }, 130000);
+                              if (exec && exec.ok) {
+                                if (Array.isArray(exec.outcomes)) {
+                                  tt.streamOutcomes.push(...exec.outcomes);
+                                  exec.outcomes.forEach((o, idx) => {
+                                    const tDef = remaining[idx] || {};
+                                    tt.anyToolsRan = true;
+                                    tt.lastBatchExecuted.push({ name: o?.name || tDef.name, args: tDef.arguments || {}, outcome: o });
+                                  });
+                                }
+                                if (exec.stepCount) tt.streamStepCount = exec.stepCount;
+                                if (exec.hitMilestone) tt.streamMilestone = true;
+                                if (exec.pauseForInput) tt.streamPauseInput = true;
+                                if (exec.summaryEveryN) tt.streamSummaryEveryN = Math.min(10, Math.max(1, Number(exec.summaryEveryN) || tt.streamSummaryEveryN));
+                                if (exec.batchSummary) window.postMessage({ __formaBatchSummary: exec.batchSummary }, "*");
+                              }
+                            }
+
+                            if (tt.streamPauseInput || (curInit.signal && curInit.signal.aborted) || st.totalSteps >= 160) {
+                              window.postMessage({ __formaStreamState: { state: "tool-done", chatId: st.activeConvUuid || oldUuid } }, "*");
+                              continue;
+                            }
+
+                            const nextPrompt = recoveryPrompt || buildToolResultPrompt(tt.streamOutcomes, {
+                              milestone: tt.streamMilestone,
+                              stepCount: tt.streamStepCount || st.totalSteps,
+                              summaryEveryN: tt.streamSummaryEveryN,
+                              mode: st.agentCtx && st.agentCtx.mode,
+                            });
+                            // Continuous execution: never wait for a reflection turn.
+                            st.totalSteps = tt.streamStepCount || (st.totalSteps + tt.dispatchedTools.length + remaining.length);
+                            window.postMessage({ __formaStreamState: { state: tt.streamMilestone ? "reflecting" : "thinking", chatId: st.activeConvUuid || oldUuid, stepCount: tt.streamStepCount || st.totalSteps, cadence: tt.streamSummaryEveryN } }, "*");
+                            activeTurnTurns += 1;
+                            const sent = await sendPerformFollowUp(st, aid, nextPrompt);
+                            if (sent) pendingFollowUp = true;
+                          }
+                        }
+                      }
+                      if (sawNotFoundFallback) break;
+                    }
+
+                    if (sawNotFoundFallback) break;
+                    if (!pendingFollowUp) break;
+
+                    // Reconnect StreamTimeline for the dispatched follow-up turn
+                    const nextTargetUuid = (oldUuid && bardAliasToCanonical.get(oldUuid)) || aliasUuid || oldUuid;
+                    curRes = await origFetch(pathname, makeStreamInit(nextTargetUuid));
+                    if (!curRes || !curRes.ok || !curRes.body) break;
+                  }
+
+                  if (lastTrailerPayload && emittedData) {
+                    try { controller.enqueue(connectPackFrame(0x02, lastTrailerPayload)); } catch {}
+                  }
+                } catch (err) {
+                  bridge("log", { msg: "[bard] stream-err", data: { err: String(err?.message || err) } });
+                } finally {
+                  const st = getState();
+                  window.postMessage({ __formaStreamState: { state: "done", chatId: (st && st.activeConvUuid) || oldUuid } }, "*");
+                  try { controller.close(); } catch {}
+                  bridge("captureNow");
+                }
+              },
+              cancel() {
+                const st = getState();
+                window.postMessage({ __formaStreamState: { state: "done", chatId: (st && st.activeConvUuid) || oldUuid } }, "*");
+                bridge("agentStop", (st && st.activeConvUuid) || oldUuid);
+              },
+            });
+
+            const resHdrs = {};
+            try {
+              firstRes.headers.forEach((v, k) => {
+                const lk = k.toLowerCase();
+                if (lk !== "content-length" && lk !== "content-encoding" && lk !== "connect-content-encoding" && lk !== "transfer-encoding") {
+                  resHdrs[k] = v;
+                }
+              });
+            } catch {}
+            if (!resHdrs["content-type"] && !resHdrs["Content-Type"]) resHdrs["content-type"] = "application/connect+proto";
+            return new Response(wrappedBardStream, {
+              status: firstRes.status || 200,
+              statusText: firstRes.statusText || "OK",
+              headers: resHdrs,
+            });
+          }
         }
 
         const subMatch = !compMatch && !convMatch ? pathname.match(/^\\/api\\/organizations\\/([a-f0-9-]{36})\\/chat_conversations\\/([a-f0-9-]{36})\\/(.+)$/i) : null;
@@ -1896,7 +3780,7 @@
         }
 
         const passRes = await origFetch(input, init);
-        if (!passRes.ok && pathname && /^\\/(?:api|v1|v2)\\//i.test(pathname) && passRes.status >= 400) {
+        if (!passRes.ok && pathname && /^\\/(?:api|v1|v2|claudeai-rpc)\\//i.test(pathname) && passRes.status >= 400) {
           bridge("log", { msg: "[fetch-hook] http-err", data: { method, status: passRes.status, path: pathname.slice(0, 140) } });
         }
         return passRes;
@@ -2028,16 +3912,14 @@
   pointer-events: auto;
   outline: none;
   user-select: none;
-  transition: background .18s ease, border-color .18s ease, opacity .18s ease, transform .18s cubic-bezier(.2, .75, .25, 1), box-shadow .18s ease;
+  transition: background .18s ease, border-color .18s ease, opacity .18s ease;
 }
 .forma-toolstrip .forma-strip-btn:hover {
   background: rgba(255, 255, 255, .09);
   border-color: rgba(255, 255, 255, .24);
   opacity: 1;
-  transform: translateY(-1px);
-  box-shadow: 0 3px 10px -6px #000c;
 }
-.forma-toolstrip .forma-strip-btn:active { transform: translateY(1px); box-shadow: none; }
+.forma-toolstrip .forma-strip-btn:active { background: rgba(255, 255, 255, .13); }
 .forma-toolstrip .forma-strip-btn.fr-off { opacity: .55; }
 .forma-toolstrip .forma-strip-btn svg { width: 13px; height: 13px; flex: none; opacity: .85; }
 .forma-toolstrip .forma-strip-stop {
@@ -2047,11 +3929,11 @@
 }
 
 .forma-modes {
-  --mode-index: 2;
+  --mode-index: 3;
   position: relative;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  width: 228px;
+  grid-template-columns: repeat(4, 1fr);
+  width: 284px;
   flex: none;
   padding: 3px;
   border: 1px solid rgba(255, 255, 255, .13);
@@ -2065,12 +3947,12 @@
   left: 3px;
   top: 3px;
   bottom: 3px;
-  width: calc((100% - 6px) / 3);
+  width: calc((100% - 6px) / 4);
   border-radius: 8px;
   background: rgba(255, 255, 255, .10);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .12), 0 2px 8px -4px #000a;
   transform: translateX(calc(var(--mode-index) * 100%));
-  transition: transform .24s cubic-bezier(.3, 1.15, .3, 1), background .24s ease;
+  transition: transform .16s ease, background .16s ease;
 }
 .forma-toolstrip .forma-modes button {
   border: 0 !important;
@@ -2114,16 +3996,72 @@
   transition: background .3s ease;
 }
 .forma-live-state.busy:before {
-  border-radius: 2px;
-  width: 12px;
-  height: 2px;
-  background: linear-gradient(90deg, #9994, #ddd, #9994);
-  background-size: 200% 100%;
-  animation: forma-flow .85s linear infinite;
+  background: #d97757;
+  opacity: .9;
 }
+.forma-toolstrip.forma-tight .forma-live-state { display: none; }
 .forma-toolstrip.forma-compact .forma-live-state { display: none; }
-.forma-toolstrip.forma-compact .forma-modes { width: 196px; }
+.forma-toolstrip.forma-compact { gap: 5px; }
+.forma-toolstrip.forma-compact .forma-modes { width: 224px; }
+.forma-toolstrip.forma-compact .forma-strip-btn { padding: 0 8px; }
 @keyframes forma-flow { to { background-position: -200% 0; } }
+
+/* ---- Graph trigger & unread indicator ---- */
+.fr-graph-dot {
+  display: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f4f4f5;
+  box-shadow: 0 0 8px rgba(255,255,255,0.95), 0 0 14px rgba(224,122,85,0.85);
+  flex-shrink: 0;
+}
+.has-unread .fr-graph-dot {
+  display: inline-block;
+}
+.fr-graph-badge {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(255,255,255,0.92);
+  color: #161618;
+  font: 700 10px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.has-unread .fr-graph-badge { display: inline-flex; }
+@keyframes fr-graph-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; box-shadow: 0 0 6px rgba(255,255,255,0.95), 0 0 12px rgba(224,122,85,0.75); }
+  50% { transform: scale(1.28); opacity: .78; box-shadow: 0 0 12px rgba(255,255,255,1), 0 0 20px rgba(224,122,85,0.95); }
+}
+
+#fr-sidebar-graph-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  margin: 1px 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+#fr-sidebar-graph-btn:hover { background: rgba(127,127,127,0.14); }
+#fr-sidebar-graph-btn svg { width: 16px; height: 16px; flex-shrink: 0; opacity: .86; }
+#fr-sidebar-graph-btn .fr-sg-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#fr-sidebar-graph-btn .fr-sg-ind { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; flex-shrink: 0; }
+#fr-sidebar-graph-btn.has-unread .fr-sg-label { font-weight: 600; }
 
 #fr-btn {
   display: inline-flex;
@@ -2197,6 +4135,8 @@
 #fr-backdrop {
   position: fixed;
   inset: 0;
+  /* Above the composer strip, which sits at 2147483001. */
+  z-index: 2147483100;
   display: none;
   align-items: center;
   justify-content: center;
@@ -2288,6 +4228,9 @@
   font: inherit; font-size: 11px; padding: 4px 9px; border-radius: 7px; cursor: pointer; opacity: .8;
 }
 .fr-mini:hover { opacity: 1; background: rgba(127,127,127,.14); }
+.fr-mini-on { opacity: .55; cursor: default; border-color: rgba(64,190,120,.45); }
+.fr-mini-on:hover { background: transparent; }
+.fr-mini-off { opacity: .4; cursor: default; }
 
 /* conversation reader */
 .fr-conv { display: flex; flex-direction: column; gap: 10px; }
@@ -2309,6 +4252,7 @@
 
 #fr-toast {
   position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(8px);
+  z-index: 2147483250;
   padding: 8px 14px; border-radius: 9px; font-size: 12px;
   background: #2b2a28; color: #ecebe8; border: 1px solid rgba(127,127,127,.24);
   opacity: 0; transition: opacity .18s ease, transform .18s ease; pointer-events: none;
@@ -2425,94 +4369,248 @@
 .forma-tool-result-turn { display: none !important; }
 .forma-tool-fence-hidden { display: none !important; }
 
-/* ---- Qwen Inline Activity, Thinking Shimmer & Per-Tool Animations ---- */
+/* ---- Claude Code (Ion) Animations, Tokens & Components ---- */
+:root {
+  --cds-clay: #d97757;
+  --cds-clay-emphasized: #c6613f;
+  --cds-surface-1: #191919;
+  --cds-surface-2: #1f1f1f;
+  --cds-surface-popover: #303030;
+  --cds-border-line: rgba(255, 255, 255, 0.12);
+  --cds-border-subtle: rgba(255, 255, 255, 0.08);
+  --cds-fill-success: #10a122;
+  --cds-fill-danger: #dc3c3d;
+  --cds-dur-snap: 160ms;
+  --cds-dur-base: 260ms;
+  --cds-ease-out: cubic-bezier(0, 0, .2, 1);
+}
+@keyframes cds-dot-pulse {
+  0%, 5% { opacity: .2857; animation-timing-function: cubic-bezier(.165,.84,.44,1); }
+  15%, 25% { opacity: 1; animation-timing-function: cubic-bezier(.165,.84,.44,1); }
+  65%, 100% { opacity: .2857; }
+}
+@keyframes cds-working-dot-halo {
+  50% { opacity: .32; transform: scale(1.55); }
+}
+@keyframes cds-shimmer-text-shine {
+  0%, 15% { background-position: 83.333% 0; animation-timing-function: cubic-bezier(.714,.121,.211,.888); }
+  85%, 100% { background-position: 16.667% 0; }
+}
+@keyframes check-pop {
+  0% { opacity: 0; transform: scale(.65); }
+  65% { opacity: 1; transform: scale(1.12); }
+  100% { opacity: 1; transform: scale(1); }
+}
+@keyframes expand-rows {
+  0% { opacity: 0; transform: translateY(-4px); }
+  100% { opacity: 1; transform: none; }
+}
+@keyframes todo-reveal-decay {
+  0%, 55% { background-color: rgba(255,255,255,0.06); }
+  100% { background-color: transparent; }
+}
+@keyframes todo-rail-shimmer {
+  0% { transform: translateY(-100%); }
+  100% { transform: translateY(100%); }
+}
+.cds-dots-wrap { display: inline-flex; align-items: center; gap: 3px; margin-right: 4px; vertical-align: middle; }
+.cds-dot {
+  width: 3.5px; height: 3.5px; border-radius: 9999px;
+  background: var(--cds-clay, #d97757);
+  opacity: .2857;
+  animation: 1.8s linear infinite cds-dot-pulse;
+}
+.cds-dot:nth-child(2) { animation-delay: .2s; }
+.cds-dot:nth-child(3) { animation-delay: .4s; }
+.cds-working-dot-wrap { position: relative; display: inline-flex; width: 10px; height: 10px; align-items: center; justify-content: center; flex-shrink: 0; }
+.cds-working-dot-core { width: 6px; height: 6px; border-radius: 9999px; background: var(--cds-clay, #d97757); }
+.cds-working-dot-halo { position: absolute; inset: 0; border-radius: 9999px; background: var(--cds-clay, #d97757); opacity: 0; animation: 2.5s ease-in-out infinite cds-working-dot-halo; }
 @keyframes forma-shimmer {
   0% { background-position: 180% 0; }
   100% { background-position: -180% 0; }
 }
-.forma-msg-slot { margin: 2px 0 8px 0; overflow-anchor: none; contain: layout style; }
+.forma-msg-slot { margin: 0; overflow: visible; display: flex; flex-direction: column; gap: 2px; }
+/* A step that called tools keeps only the action rows: intermediate chatter is
+   hidden by the model contract (no prose between batches). */
 .forma-inline-live-text,
+.forma-thinking-card.is-active .forma-thinking-title,
 .forma-exec-group.is-running .forma-exec-title,
 .forma-exec-row.running .forma-row-label {
-  background: linear-gradient(100deg, rgba(236,236,236,0.48) 0%, rgba(236,236,236,0.48) 36%, rgba(255,255,255,0.98) 50%, rgba(236,236,236,0.48) 64%, rgba(236,236,236,0.48) 100%);
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent !important;
-  animation: forma-shimmer 1.75s linear infinite;
+  background: none !important;
+  color: inherit;
+  animation: none !important;
 }
+.forma-exec-row:not(.running) .forma-live-dot { display: none !important; }
+.forma-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.16);
+  border-top-color: rgba(236, 236, 236, 0.8);
+  animation: forma-spin 0.8s linear infinite;
+  flex: none;
+}
+@keyframes forma-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .forma-spinner { animation: none; border-top-color: rgba(236, 236, 236, 0.45); }
+}
+
+/* ---- Thinking line (native app already renders its own thought row) ---- */
+.forma-thinking-card {
+  display: none !important;
+  border-radius: 0;
+  border: none;
+  background: transparent;
+  overflow: visible;
+}
+.forma-thinking-card.is-active { border: none; background: transparent; }
+.forma-thinking-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: rgba(236,236,236,0.52);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  font-size: 12px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+}
+.forma-thinking-head:hover { color: rgba(255,255,255,0.85); }
+.forma-thinking-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: rgba(236,236,236,0.42);
+}
+.forma-thinking-ico svg { width: 13px; height: 13px; display: block; }
+.forma-thinking-card.is-active .forma-thinking-ico { color: rgba(236,236,236,0.6); animation: none; }
+.forma-thinking-card:not(.is-active) .forma-thinking-ico { animation: none !important; }
+.forma-thinking-title { font-weight: 400; }
+.forma-thinking-meta {
+  margin-left: auto;
+  font-size: 11px;
+  color: rgba(236,236,236,0.32);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.forma-thinking-chev {
+  font-size: 10px;
+  color: rgba(236,236,236,0.3);
+  transition: transform .15s ease;
+}
+.forma-thinking-card:not(.is-open) .forma-thinking-chev { transform: rotate(-90deg); }
+.forma-thinking-body {
+  display: none;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px 0 6px 21px;
+  border-top: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  font-size: 12px;
+  line-height: 1.55;
+  color: rgba(228,228,231,0.66);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.forma-thinking-card.is-open .forma-thinking-body { display: block; }
+.forma-thinking-card.is-empty .forma-thinking-body { display: none !important; }
+.forma-thinking-card.is-empty .forma-thinking-chev { display: none; }
+
 .forma-inline-live { display: inline-flex; align-items: center; gap: 8px; margin: 4px 0 6px 0; padding: 2px 0; font-size: 13.5px; line-height: 1.45; color: rgba(236,236,236,0.7); }
 .forma-inline-live[hidden] { display: none !important; }
 .forma-inline-live-text { font-weight: 500; }
 .forma-inline-live-detail { font-size: 12.5px; color: rgba(236,236,236,0.48); white-space: nowrap; }
-.forma-exec-group { margin: 4px 0 10px 0; padding: 0; border: none !important; background: transparent !important; box-shadow: none !important; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; font-size: 13.5px; line-height: 1.45; color: rgba(236,236,236,0.72); }
-.forma-exec-head { display: inline-flex; align-items: center; gap: 8px; padding: 2px 0; margin: 0; border: none; background: transparent; color: rgba(236,236,236,0.74); font-size: 13.5px; font-weight: 500; cursor: pointer; user-select: none; max-width: 100%; transition: color .14s ease; }
-.forma-exec-head:hover { color: rgba(255,255,255,0.94); }
-.forma-exec-ico, .forma-row-ico { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex-shrink: 0; color: rgba(236,236,236,0.6); }
-.forma-exec-ico svg, .forma-row-ico svg { width: 15px; height: 15px; display: block; }
-.forma-exec-group.is-running .forma-exec-ico, .forma-exec-row.running .forma-row-ico { color: rgba(255,255,255,0.88); }
+.forma-exec-group { margin: 0; padding: 0; border: none !important; background: transparent !important; box-shadow: none !important; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; font-size: 12.5px; line-height: 1.5; color: rgba(236,236,236,0.66); }
+.forma-exec-head { display: inline-flex; align-items: center; gap: 7px; height: 24px; padding: 0; margin: 0; border: none; background: transparent; color: rgba(236,236,236,0.58); font-size: 12.5px; font-weight: 400; cursor: pointer; user-select: none; max-width: 100%; }
+.forma-exec-head:hover { color: rgba(255,255,255,0.9); }
+.forma-exec-ico, .forma-row-ico { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex-shrink: 0; color: rgba(236,236,236,0.42); }
+.forma-exec-ico svg, .forma-row-ico svg { width: 13px; height: 13px; display: block; }
+.forma-exec-group.is-running .forma-exec-ico, .forma-exec-row.running .forma-row-ico { color: rgba(236,236,236,0.6); }
 .forma-exec-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.forma-exec-live-badge { font-size: 12px; font-weight: 400; color: rgba(236,236,236,0.46); white-space: nowrap; flex-shrink: 0; }
-.forma-exec-chev { display: inline-flex; align-items: center; font-size: 11px; color: rgba(236,236,236,0.46); transition: transform .16s ease; }
+.forma-exec-live-badge { width: 52px; flex: none; text-align: right; font-size: 11px; font-weight: 400; color: rgba(236,236,236,0.34); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.forma-exec-chev { display: inline-flex; align-items: center; font-size: 10px; color: rgba(236,236,236,0.3); transition: transform .15s ease; }
 .forma-exec-group:not(.is-open) .forma-exec-chev { transform: rotate(-90deg); }
-.forma-exec-body { display: none; margin-top: 3px; }
+.forma-exec-body { display: none; margin-top: 1px; }
 .forma-exec-group.is-open .forma-exec-body { display: block; }
-.forma-exec-list { display: flex; flex-direction: column; gap: 2px; }
-.forma-exec-row { display: flex; flex-direction: column; margin: 0; padding: 0; border: none; background: transparent; animation: forma-row-enter .16s cubic-bezier(.22,1,.36,1) both; }
-@keyframes forma-row-enter { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } }
-.forma-row-btn { display: flex; align-items: center; gap: 8px; width: 100%; padding: 3px 0; border: none; background: transparent; color: rgba(236,236,236,0.68); font-size: 13px; text-align: left; cursor: pointer; transition: color .14s ease; }
-.forma-row-btn:hover { color: rgba(255,255,255,0.94); }
-.forma-row-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
-.forma-exec-row:not(.is-cmd) .forma-row-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; font-size: 13px; }
-.forma-row-meta { flex-shrink: 0; font-size: 11.5px; color: rgba(236,236,236,0.44); font-variant-numeric: tabular-nums; }
+.forma-exec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin-left: 0;
+  padding-left: 0;
+  border-left: 0;
+}
+.forma-exec-row { display: flex; flex-direction: column; margin: 0; padding: 0; border: none; background: transparent; }
+/* No group header: every call is one quiet line, exactly like the Claude Code
+   transcript. The header stays in the DOM for older rows but never renders. */
+.forma-exec-head { display: none !important; }
+.forma-exec-body { display: block; margin-top: 0; }
+.forma-row-dot { width: 5px; height: 5px; border-radius: 50%; background: rgba(236, 236, 236, 0.34); }
+.forma-row-dot.is-err { background: #f87171; }
+.forma-row-btn { display: flex; align-items: center; gap: 7px; width: 100%; height: 24px; padding: 0; border: none; background: transparent; color: rgba(236,236,236,0.62); font-size: 12.5px; text-align: left; cursor: pointer; }
+.forma-row-btn:hover { color: rgba(255,255,255,0.92); }
+.forma-row-tool { flex: none; min-width: 38px; font-size: 10.5px; letter-spacing: .02em; color: rgba(236,236,236,0.38); text-transform: none; }
+.forma-row-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.8px; }
+.forma-exec-row:not(.is-cmd) .forma-row-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; font-size: 12.5px; }
+.forma-row-meta { flex: none; margin-left: 2px; text-align: left; font-size: 11px; color: rgba(236,236,236,0.32); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .forma-exec-row.error .forma-row-meta { color: #fca5a5; }
-.forma-diff-badges { display: inline-flex; align-items: center; gap: 5px; margin-right: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; }
+.forma-diff-badges { display: inline-flex; align-items: center; gap: 5px; margin-right: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .forma-diff-badges[hidden] { display: none; }
-.forma-diff-add { color: #adadad; background: rgba(145,145,145,0.14); border: 1px solid rgba(173,173,173,0.28); border-radius: 5px; padding: 0 5px; }
-.forma-diff-del { color: #8e8e8e; background: rgba(104,104,104,0.14); border: 1px solid rgba(142,142,142,0.28); border-radius: 5px; padding: 0 5px; }
-.forma-row-chev { font-size: 11px; color: rgba(236,236,236,0.44); transition: transform .16s ease; }
+.forma-diff-add { color: #34d399; }
+.forma-diff-del { color: #f87171; }
+.forma-row-chev { font-size: 10px; color: rgba(236,236,236,0.3); opacity: 0; }
+.forma-row-btn:hover .forma-row-chev, .forma-exec-row.is-expanded .forma-row-chev { opacity: .55; }
 .forma-exec-row.is-expanded .forma-row-chev { transform: rotate(180deg); }
-.forma-shell-card { display: none; margin: 8px 0 10px 0; border-radius: 14px; border: 1px solid rgba(255,255,255,0.10); background: #0e0e12; overflow: hidden; box-shadow: inset 0 1px 0 rgba(255,255,255,0.05), 0 10px 28px rgba(0,0,0,0.35); }
+.forma-shell-card { display: none; margin: 4px 0 6px 0; border-radius: 10px; border: 1px solid rgba(255,255,255,0.09); background: #101012; overflow: hidden; }
 .forma-exec-row.is-expanded .forma-shell-card { display: block; }
-.forma-shell-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px 6px 14px; font-size: 12px; font-weight: 500; color: rgba(236,236,236,0.62); border-bottom: 1px solid rgba(255,255,255,0.06); }
-.forma-shell-kind { font-size: 11px; opacity: .65; }
-.forma-shell-copy { margin-left: auto; border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.04); color: rgba(236,236,236,0.75); border-radius: 999px; padding: 3px 10px; font-size: 11px; cursor: pointer; transition: all .14s ease; }
-.forma-shell-copy:hover { color: #fff; background: rgba(255,255,255,0.09); border-color: rgba(255,255,255,0.26); }
-.forma-shell-cmd { display: flex; align-items: flex-start; gap: 8px; padding: 8px 14px; font-family: "Geist Mono", "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px; line-height: 1.58; color: rgba(244,244,248,0.94); overflow-x: auto; white-space: pre; }
-.forma-shell-prompt { color: rgba(236,236,236,0.45); user-select: none; }
-.forma-shell-out { margin: 0; padding: 8px 14px 12px 14px; font-family: "Geist Mono", "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px; line-height: 1.6; tab-size: 2; color: rgba(230,232,238,0.82); white-space: pre; overflow-x: auto; max-height: 280px; overflow-y: auto; }
-.forma-shell-foot { display: flex; justify-content: flex-end; padding: 4px 14px 10px 14px; font-size: 11.5px; color: rgba(236,236,236,0.5); }
-.forma-live-code { margin: 6px 0 10px 24px; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.10); background: #0d0d11; font-family: "Geist Mono", "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px; line-height: 1.58; tab-size: 2; color: rgba(236,238,244,0.88); white-space: pre; overflow-x: auto; max-height: 220px; overflow-y: auto; }
-.forma-live-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #e07a55; margin-right: 6px; vertical-align: middle; animation: forma-pulse-dot 1s ease-in-out infinite; }
-@keyframes forma-pulse-dot { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(.75); } }
-.forma-exec-row.running[data-kind="cmd"] .forma-row-ico svg { animation: forma-anim-cmd .75s ease-in-out infinite; }
-.forma-exec-row.running[data-kind="edit"] .forma-row-ico svg { animation: forma-anim-edit .65s ease-in-out infinite; }
-.forma-exec-row.running[data-kind="write"] .forma-row-ico svg { animation: forma-anim-write .7s ease-in-out infinite; }
-.forma-exec-row.running[data-kind="read"] .forma-row-ico svg { animation: forma-anim-read 1.1s ease-in-out infinite; }
-.forma-exec-row.running[data-kind="search"] .forma-row-ico svg { animation: forma-anim-search .9s cubic-bezier(.4,0,.2,1) infinite; }
-.forma-exec-row.running[data-kind="folder"] .forma-row-ico svg { animation: forma-anim-folder .8s ease-in-out infinite; }
-.forma-exec-row.running[data-kind="skill"] .forma-row-ico svg { animation: forma-anim-skill 1.4s linear infinite; }
-.forma-exec-row.running[data-kind="connect"] .forma-row-ico svg { animation: forma-anim-connect .9s ease-in-out infinite; }
-.forma-exec-row.running[data-kind="settings"] .forma-row-ico svg { animation: forma-anim-settings 1.8s linear infinite; }
-.forma-exec-row.running[data-kind="batch"] .forma-row-ico svg { animation: forma-anim-batch .55s ease-in-out infinite; }
-.forma-exec-row.running[data-kind="web"] .forma-row-ico svg { animation: forma-anim-web 1.2s ease-in-out infinite; }
-.forma-exec-row.running[data-kind="image"] .forma-row-ico svg { animation: forma-anim-image .9s ease-in-out infinite; }
-.forma-exec-row.running[data-kind="sys"] .forma-row-ico svg { animation: forma-anim-sys 1.0s ease-in-out infinite; }
-.forma-exec-row.done .forma-row-ico svg { animation: forma-done-pop .24s cubic-bezier(.2,.9,.3,1.3) both; }
-@keyframes forma-anim-cmd { 0%,100% { transform: translateX(0); opacity: 1; } 50% { transform: translateX(1.6px); opacity: .62; } }
-@keyframes forma-anim-edit { 0%,100% { transform: rotate(0deg) translate(0,0); } 35% { transform: rotate(-14deg) translate(-1px,1px); } 70% { transform: rotate(8deg) translate(1px,-0.5px); } }
-@keyframes forma-anim-write { 0%,100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-1.8px) scale(1.08); } }
-@keyframes forma-anim-read { 0%,100% { transform: scaleY(1); opacity: 1; } 50% { transform: scaleY(.72); opacity: .7; } }
-@keyframes forma-anim-search { 0%,100% { transform: rotate(0deg) scale(1); } 50% { transform: rotate(-16deg) scale(1.12); } }
-@keyframes forma-anim-folder { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-1.5px) scale(1.05); } }
-@keyframes forma-anim-skill { 0% { transform: rotate(0deg) scale(.92); } 50% { transform: rotate(180deg) scale(1.12); } 100% { transform: rotate(360deg) scale(.92); } }
-@keyframes forma-anim-connect { 0%,100% { transform: scale(1) rotate(0deg); } 50% { transform: scale(1.14) rotate(12deg); } }
-@keyframes forma-anim-settings { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-@keyframes forma-anim-batch { 0%,100% { transform: scale(1) translateY(0); } 50% { transform: scale(1.18) translateY(-1px); } }
-@keyframes forma-anim-web { 0%,100% { transform: scale(1); } 50% { transform: scale(1.12); } }
-@keyframes forma-anim-image { 0%,100% { transform: scale(1); } 50% { transform: scale(1.1); } }
-@keyframes forma-anim-sys { 0%,100% { transform: scale(1); opacity: .75; } 50% { transform: scale(1.08); opacity: 1; } }
-@keyframes forma-done-pop { 0% { transform: scale(.82); } 65% { transform: scale(1.12); } 100% { transform: scale(1); } }
+.forma-shell-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px 4px 12px; font-size: 11px; font-weight: 500; color: rgba(236,236,236,0.55); border-bottom: 1px solid rgba(255,255,255,0.05); }
+.forma-shell-kind { font-size: 10.5px; opacity: .6; }
+.forma-shell-copy { margin-left: auto; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.03); color: rgba(236,236,236,0.7); border-radius: 999px; padding: 2px 9px; font-size: 10.5px; cursor: pointer; }
+.forma-shell-copy:hover { color: #fff; background: rgba(255,255,255,0.08); border-color: rgba(255,255,255,0.22); }
+.forma-shell-cmd { display: flex; align-items: flex-start; gap: 8px; padding: 7px 12px; font-family: "Geist Mono", "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.55; color: rgba(244,244,248,0.92); overflow-x: auto; white-space: pre; }
+.forma-shell-prompt { color: rgba(236,236,236,0.4); user-select: none; }
+.forma-shell-out { margin: 0; padding: 7px 12px 10px 12px; font-family: "Geist Mono", "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.8px; line-height: 1.55; tab-size: 2; color: rgba(230,232,238,0.8); white-space: pre; overflow-x: auto; max-height: 260px; overflow-y: auto; }
+.forma-shell-foot { display: flex; justify-content: flex-end; padding: 3px 12px 8px 12px; font-size: 10.5px; color: rgba(236,236,236,0.45); }
+.forma-live-box { margin: 4px 0 6px 22px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.09); background: #101012; overflow: hidden; }
+.forma-live-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid rgba(255,255,255,0.05); background: rgba(255,255,255,0.02); font-size: 11px; color: rgba(236,236,236,0.7); }
+.forma-live-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: #f2f2f4; }
+.forma-live-stats { flex-shrink: 0; font-size: 10.5px; color: rgba(236,236,236,0.48); font-variant-numeric: tabular-nums; }
+.forma-live-code { margin: 0; padding: 8px 12px 10px 12px; border: none; border-radius: 0; background: transparent; font-family: "Geist Mono", "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.8px; line-height: 1.55; tab-size: 2; color: rgba(236,238,244,0.9); white-space: pre; overflow-x: auto; max-height: 260px; overflow-y: auto; }
+.forma-exec-row.running .forma-live-code::after { content: "▌"; color: #e07a55; margin-left: 2px; animation: forma-cursor-blink .85s steps(2, start) infinite; }
+@keyframes forma-cursor-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
+.forma-code-card { display: none; margin: 6px 0 10px 24px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.10); background: #0e0e12; overflow: hidden; box-shadow: inset 0 1px 0 rgba(255,255,255,0.04), 0 8px 24px rgba(0,0,0,0.3); }
+.forma-exec-row.is-expanded .forma-code-card { display: block; }
+.forma-code-pre { margin: 0; padding: 10px 14px 12px 14px; font-family: "Geist Mono", "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.2px; line-height: 1.56; tab-size: 2; color: rgba(230,232,238,0.88); white-space: pre; overflow-x: auto; max-height: 280px; overflow-y: auto; }
+.forma-reflect-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  margin: 4px 0 6px 0;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(201,100,66,0.32);
+  background: rgba(201,100,66,0.10);
+  color: rgba(244,240,236,0.88);
+  font-size: 11.8px;
+  font-weight: 500;
+}
+.forma-reflect-pill.is-done {
+  border-color: rgba(255,255,255,0.10);
+  background: rgba(255,255,255,0.035);
+  color: rgba(236,236,236,0.68);
+}
+.forma-live-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #d97757; margin-right: 6px; vertical-align: middle; }
 
 .fr-modes { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 .fr-mode-btn { flex: 1 1 0; min-width: 90px; padding: 7px 9px; border-radius: 8px; border: 1px solid rgba(127,127,127,.24); background: rgba(127,127,127,.08); color: inherit; font: 500 12px/1.2 inherit; cursor: pointer; text-align: center; }
@@ -2520,7 +4618,691 @@
 .fr-textarea { width: 100%; min-height: 82px; padding: 8px 10px; border-radius: 8px; border: 1px solid rgba(127,127,127,.24); background: #141312; color: #ecebe8; font: 12px/1.45 ui-monospace, Consolas, monospace; resize: vertical; outline: none; }
 .fr-textarea:focus { border-color: rgba(236,235,232,.4); }
 .fr-row-path { padding: 7px 10px; border-radius: 8px; background: rgba(127,127,127,.08); border: 1px solid rgba(127,127,127,.16); font: 11.5px/1.4 ui-monospace, Consolas, monospace; word-break: break-all; color: #d6d3ce; }
+
+/* ---- OptiGehirn Obsidian Knowledge Graph ---- */
+#fr-graph-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483150;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  background: rgba(8, 8, 10, 0.72);
+  backdrop-filter: blur(6px);
+  pointer-events: auto;
+  animation: fr-fade .16s ease;
+}
+#fr-graph-overlay.fr-open { display: flex; }
+.fr-g-win {
+  width: min(1340px, calc(100vw - 32px));
+  height: min(860px, calc(100vh - 32px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #161618;
+  color: #ececef;
+  box-shadow: 0 28px 90px rgba(0, 0, 0, 0.72);
+  font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  overflow: hidden;
+}
+.fr-g-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: #1b1b1e;
+  flex-wrap: wrap;
+}
+.fr-g-brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13.5px; letter-spacing: -.01em; margin-right: 4px; }
+.fr-g-brand svg { width: 16px; height: 16px; opacity: .92; }
+.fr-g-stats { font-size: 11.5px; color: rgba(236, 236, 239, 0.5); font-variant-numeric: tabular-nums; margin-right: 8px; }
+.fr-g-search {
+  width: 210px;
+  max-width: 32vw;
+  height: 29px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #121214;
+  color: #f4f4f5;
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.fr-g-search:focus { border-color: rgba(255, 255, 255, 0.34); }
+.fr-g-pills { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.fr-g-pill {
+  height: 25px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.03);
+  color: rgba(236, 236, 239, 0.65);
+  font: 500 11px/1 inherit;
+  cursor: pointer;
+  transition: all .14s ease;
+}
+.fr-g-pill:hover { color: #fff; border-color: rgba(255, 255, 255, 0.24); }
+.fr-g-pill.fr-on { background: rgba(255, 255, 255, 0.14); color: #fff; border-color: rgba(255, 255, 255, 0.32); }
+.fr-g-right { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.fr-g-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: #121214;
+}
+.fr-g-seg button {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(236, 236, 239, 0.6);
+  font: 600 11px/1 inherit;
+  cursor: pointer;
+}
+.fr-g-seg button.fr-on { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.fr-g-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #ececef;
+  font: 500 11.5px/1 inherit;
+  cursor: pointer;
+}
+.fr-g-btn:hover { background: rgba(255, 255, 255, 0.11); border-color: rgba(255, 255, 255, 0.26); }
+.fr-g-btn.fr-primary { background: #ececef; color: #161618; border-color: #ececef; font-weight: 600; }
+.fr-g-btn.fr-primary:hover { background: #ffffff; }
+.fr-g-stage {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  background: #161618;
+  overflow: hidden;
+}
+#fr-graph-canvas {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+}
+#fr-graph-canvas.dragging { cursor: grabbing; }
+.fr-g-empty {
+  position: absolute;
+  inset: 0;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+  color: rgba(236, 236, 239, 0.5);
+  text-align: center;
+  padding: 24px;
+}
+.fr-g-empty.fr-on { display: flex; }
+.fr-g-hint {
+  position: absolute;
+  left: 14px;
+  bottom: 12px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(18, 18, 20, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: rgba(236, 236, 239, 0.52);
+  font-size: 11px;
+  pointer-events: none;
+}
+.fr-g-inspector {
+  width: 348px;
+  flex: 0 0 348px;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(22, 22, 25, 0.96);
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+.fr-g-inspector.fr-on { display: flex; }
+.fr-g-insp-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.fr-g-insp-title { font-size: 15.5px; font-weight: 600; color: #fff; word-break: break-word; line-height: 1.35; }
+.fr-g-insp-type {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: rgba(236, 236, 239, 0.78);
+}
+.fr-g-insp-desc { font-size: 13px; line-height: 1.62; color: rgba(236, 236, 239, 0.86); white-space: pre-wrap; word-break: break-word; }
+.fr-g-insp-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.fr-g-insp-tag { padding: 2px 7px; border-radius: 6px; background: rgba(255,255,255,0.06); font-size: 11px; color: rgba(236,236,239,0.72); }
+.fr-g-insp-sec { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: rgba(236, 236, 239, 0.45); margin-top: 4px; }
+.fr-g-link-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  color: #ececef;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.fr-g-link-btn:hover { background: rgba(255, 255, 255, 0.09); border-color: rgba(255, 255, 255, 0.22); }
+.fr-g-link-rel { font-size: 10.5px; color: rgba(236, 236, 239, 0.5); white-space: nowrap; }
+.fr-g-add-pop {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  width: 310px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #1d1d21;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 5;
+}
+.fr-g-add-pop.fr-on { display: flex; }
+.fr-g-outline {
+  width: 288px;
+  flex: 0 0 288px;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(20, 20, 23, 0.96);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  transition: width .16s ease, flex-basis .16s ease;
+}
+.fr-g-outline.fr-collapsed {
+  width: 0;
+  flex-basis: 0;
+  border-right: 0;
+  overflow: hidden;
+}
+.fr-g-outline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 11px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: rgba(236, 236, 239, 0.65);
+}
+.fr-g-outline-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.fr-g-sources {
+  flex: 0 0 auto;
+  max-height: 208px;
+  overflow-y: auto;
+  padding: 7px 7px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.fr-g-src-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 3px 4px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .07em;
+  color: rgba(236, 236, 239, 0.48);
+}
+.fr-g-src-add {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: #ececef;
+  font: 600 13px/1 inherit;
+  cursor: pointer;
+}
+.fr-g-src-add:hover { background: rgba(255, 255, 255, 0.14); }
+.fr-g-src { display: flex; align-items: center; gap: 2px; border-radius: 7px; border: 1px solid transparent; }
+.fr-g-src.fr-on { background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.2); }
+.fr-g-src-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border: 0;
+  background: transparent;
+  color: rgba(236, 236, 239, 0.86);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.fr-g-src-main:hover { color: #fff; }
+.fr-g-src-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fr-g-src-count { flex-shrink: 0; min-width: 20px; text-align: right; font-size: 10.5px; color: rgba(236, 236, 239, 0.45); font-variant-numeric: tabular-nums; }
+.fr-g-src-act {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: rgba(236, 236, 239, 0.55);
+  font: 12px/1 inherit;
+  cursor: pointer;
+}
+.fr-g-src-act:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
+.fr-g-src-empty { padding: 2px 5px 6px; font-size: 11px; line-height: 1.4; color: rgba(236, 236, 239, 0.42); }
+.fr-g-outline-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgba(236, 236, 239, 0.86);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+.fr-g-outline-item:hover { background: rgba(255, 255, 255, 0.06); }
+.fr-g-outline-item.fr-on { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.24); color: #fff; font-weight: 600; }
+.fr-g-outline-type {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(236, 236, 239, 0.65);
+}
+.fr-g-outline-lbl {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: normal;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.fr-g-insp-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.fr-g-btn.fr-danger { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; background: rgba(239, 68, 68, 0.1); }
+.fr-g-btn.fr-danger:hover { background: rgba(239, 68, 68, 0.2); border-color: rgba(239, 68, 68, 0.7); }
+.fr-g-insp-msgs { display: flex; flex-direction: column; gap: 6px; }
+.fr-g-insp-msg {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: rgba(236, 236, 239, 0.82);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.fr-g-insp-msg-who {
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: .07em;
+  color: rgba(236, 236, 239, 0.46);
+  margin-bottom: 3px;
+}
+.fr-skill-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(127, 127, 127, .2);
+  background: rgba(127, 127, 127, .05);
+  margin-bottom: 10px;
+}
+.fr-skill-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; }
+
+/* ---- Command Batch Summary Card & Toast ---- */
+.fr-cadence-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 6px;
+}
+.fr-cadence-row .fr-select {
+  width: auto;
+  min-width: 170px;
+}
+.forma-batch-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(24, 24, 28, 0.94);
+  color: #ececef;
+  font: 12px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  margin: 6px 0;
+}
+.forma-batch-summary.has-fail {
+  border-color: rgba(239, 68, 68, 0.42);
+}
+.forma-batch-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 12.5px;
+}
+.forma-batch-summary-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(201, 100, 66, 0.22);
+  border: 1px solid rgba(201, 100, 66, 0.45);
+  color: #f3b59e;
+}
+.forma-batch-summary.has-fail .forma-batch-summary-badge {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.48);
+  color: #fca5a5;
+}
+.forma-batch-summary-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.forma-batch-summary-time { font-size: 11px; opacity: .55; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.forma-batch-summary-close {
+  border: none; background: transparent; color: rgba(236, 236, 239, 0.58);
+  cursor: pointer; font-size: 14px; line-height: 1; padding: 0 3px;
+}
+.forma-batch-summary-close:hover { color: #fff; }
+.forma-batch-summary-text {
+  font-size: 11.8px;
+  color: rgba(236, 236, 239, 0.84);
+  word-break: break-word;
+}
+.forma-batch-summary-items {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+.forma-batch-summary-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: rgba(228, 228, 231, 0.78);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.forma-batch-summary-item.is-fail { color: #fca5a5; }
+#fr-summary-toast {
+  position: fixed;
+  right: 18px;
+  bottom: 72px;
+  width: min(410px, calc(100vw - 36px));
+  z-index: 2147483240;
+  pointer-events: auto;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  border-radius: 12px;
+  opacity: 0;
+  transform: translateY(10px);
+  transition: opacity .2s ease, transform .2s ease;
+  display: none;
+}
+#fr-summary-toast.fr-on {
+  display: block;
+  opacity: 1;
+  transform: translateY(0);
+}
+#fr-summary-history {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+/* ---- Claude Code Interactive Question Card (AskUserQuestion / form.elicit) ---- */
+.forma-q-card {
+  margin: 6px 0 12px 0;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--cds-surface-2, #1f1f1f);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  color: #f4f4f2;
+}
+.forma-q-block { padding: 14px 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+.forma-q-block:last-of-type { border-bottom: none; }
+.forma-q-header {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--cds-clay, #d97757); margin-bottom: 6px;
+}
+.forma-q-text { font-size: 14px; font-weight: 500; line-height: 1.45; color: #f4f4f2; margin-bottom: 10px; }
+.forma-q-opts { display: flex; flex-direction: column; gap: 6px; }
+.forma-q-opt {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  width: 100%; text-align: left; padding: 9px 12px;
+  border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.03); color: rgba(244, 244, 242, 0.92);
+  cursor: pointer; transition: background .14s ease, border-color .14s ease, transform .12s ease;
+}
+.forma-q-opt:hover { background: rgba(255, 255, 255, 0.07); border-color: rgba(255, 255, 255, 0.22); }
+.forma-q-opt.is-selected {
+  background: rgba(217, 119, 87, 0.14);
+  border-color: rgba(217, 119, 87, 0.65);
+  color: #fff;
+}
+.forma-q-opt-lbl { font-size: 13px; font-weight: 550; }
+.forma-q-opt-desc { font-size: 12px; color: rgba(236, 236, 236, 0.62); }
+.forma-q-other {
+  width: 100%; margin-top: 4px; padding: 8px 11px; border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.12); background: rgba(0, 0, 0, 0.25);
+  color: #f4f4f2; font-size: 13px; outline: none; box-sizing: border-box;
+}
+.forma-q-other:focus { border-color: var(--cds-clay, #d97757); }
+.forma-q-foot {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 10px 16px; background: rgba(255, 255, 255, 0.025);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.forma-q-btn {
+  padding: 6px 14px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06); color: #f4f4f2; font-size: 12.5px; font-weight: 550;
+  cursor: pointer; transition: background .14s ease, opacity .14s ease;
+}
+.forma-q-btn:hover { background: rgba(255, 255, 255, 0.12); }
+.forma-q-btn.primary { background: var(--cds-clay, #d97757); border-color: var(--cds-clay, #d97757); color: #111; font-weight: 600; }
+.forma-q-btn.primary:hover { background: var(--cds-clay-emphasized, #c6613f); }
+.forma-q-submitted {
+  padding: 10px 14px; font-size: 12.5px; color: rgba(236, 236, 236, 0.72);
+  display: flex; align-items: center; gap: 8px;
+}
+
+/* ---- Proposed Plan Drawer Card ---- */
+.forma-plan-card {
+  margin: 6px 0 12px 0; border-radius: 14px;
+  border: 1px solid rgba(217, 119, 87, 0.35);
+  background: var(--cds-surface-2, #1f1f1f);
+  overflow: hidden;
+}
+.forma-plan-head {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 10px 14px; border: none; background: rgba(217, 119, 87, 0.08);
+  color: #f4f4f2; font-size: 13px; font-weight: 600; cursor: pointer; text-align: left;
+}
+.forma-plan-body {
+  padding: 12px 14px; max-height: 320px; overflow-y: auto;
+  font-size: 12.8px; line-height: 1.56; color: rgba(240, 240, 238, 0.88);
+  white-space: pre-wrap; word-break: break-word;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.forma-plan-card:not(.is-open) .forma-plan-body { display: none; }
+.forma-plan-foot {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 9px 14px; border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+/* ---- TodoWrite Live Checklist Rail ---- */
+.forma-todo-card {
+  position: relative; margin: 4px 0 6px 0; padding: 0 0 0 1px;
+  display: flex; flex-direction: column; gap: 1px;
+}
+.forma-todo-item {
+  display: flex; align-items: center; gap: 7px; font-size: 12.5px; line-height: 1.5;
+  color: rgba(236, 236, 236, 0.6); padding: 1px 0;
+}
+.forma-todo-item.is-completed { color: rgba(236, 236, 236, 0.32); }
+.forma-todo-item.is-in-progress { color: rgba(255, 255, 255, 0.9); }
+.forma-todo-check {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 12px; height: 12px; flex-shrink: 0; font-size: 10px;
+  color: rgba(236, 236, 236, 0.35);
+}
+.forma-todo-item.is-completed .forma-todo-check { color: #34d399; }
+.forma-todo-item.is-in-progress .forma-todo-check { color: #d97757; }
+body.forma-hide-todos .forma-todo-card { display: none !important; }
+
+/* ---- Sticky Bottom Turn Files & Undo Bar (Ion Edited N files bar) ---- */
+.forma-turn-files-bar {
+  position: fixed; left: 0; top: 0; z-index: 2147483002;
+  pointer-events: auto; display: none; flex-direction: column;
+  border-radius: 12px 12px 0 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-bottom: none;
+  background: var(--cds-surface-2, #1f1f1f);
+  color: #ecebe8; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+.forma-turn-files-bar.is-visible { display: flex; }
+.forma-tf-head {
+  display: flex; align-items: center; gap: 8px; padding: 6px 12px; min-height: 32px;
+  cursor: pointer; user-select: none; font-size: 12.2px;
+}
+.forma-tf-head:hover { background: rgba(255, 255, 255, 0.04); }
+.forma-tf-label { font-weight: 500; color: #f2f2ef; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.forma-tf-undo {
+  border: 1px solid rgba(255, 255, 255, 0.14); background: rgba(255, 255, 255, 0.05);
+  color: rgba(242, 242, 239, 0.85); border-radius: 6px; padding: 2px 8px;
+  font-size: 11px; font-weight: 500; cursor: pointer;
+}
+.forma-tf-undo:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
+.forma-tf-totals { display: inline-flex; align-items: center; gap: 5px; font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; font-weight: 600; }
+.forma-tf-chev { font-size: 11px; opacity: .55; transition: transform .16s ease; }
+.forma-turn-files-bar.is-expanded .forma-tf-chev { transform: rotate(180deg); }
+.forma-tf-list { display: none; flex-direction: column; max-height: 165px; overflow-y: auto; border-top: 1px solid rgba(255, 255, 255, 0.07); }
+.forma-turn-files-bar.is-expanded .forma-tf-list { display: flex; }
+.forma-tf-row {
+  display: flex; align-items: center; gap: 8px; padding: 5px 12px; border: none;
+  background: transparent; color: rgba(236, 236, 236, 0.82); font-size: 12px;
+  text-align: left; cursor: pointer; width: 100%;
+}
+.forma-tf-row:hover { background: rgba(255, 255, 255, 0.05); color: #fff; }
+.forma-tf-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; }
+
+/* ---- Slash Command Palette (/ for commands) ---- */
+.forma-slash-menu {
+  position: fixed; left: 0; top: 0; z-index: 2147483005;
+  pointer-events: auto; display: none; flex-direction: column;
+  width: min(380px, calc(100vw - 32px)); max-height: 260px; overflow-y: auto;
+  padding: 5px; border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: var(--cds-surface-popover, #2b2b2b);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
+  color: #f4f4f2; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}
+.forma-slash-menu.is-open { display: flex; animation: expand-rows .14s ease-out both; }
+.forma-slash-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 10px; border-radius: 8px; border: none; background: transparent;
+  color: inherit; text-align: left; cursor: pointer; width: 100%;
+}
+.forma-slash-item:hover, .forma-slash-item.is-active { background: rgba(255, 255, 255, 0.10); }
+.forma-slash-cmd { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; font-weight: 600; color: var(--cds-clay, #d97757); }
+.forma-slash-desc { font-size: 11.8px; color: rgba(236, 236, 236, 0.65); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- Diff Viewer Modal ---- */
+#forma-diff-modal {
+  position: fixed; inset: 0; z-index: 2147483260; display: none;
+  align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(4px); pointer-events: auto;
+}
+#forma-diff-modal.is-open { display: flex; }
+.forma-diff-box {
+  width: min(820px, calc(100vw - 40px)); max-height: min(640px, calc(100vh - 60px));
+  display: flex; flex-direction: column; border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.14); background: #161618; color: #f2f2ef;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65); overflow: hidden;
+}
+.forma-diff-head {
+  display: flex; align-items: center; gap: 10px; padding: 11px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08); background: #1e1e21;
+  font-family: ui-monospace, Consolas, monospace; font-size: 12.5px;
+}
+.forma-diff-body {
+  flex: 1; overflow: auto; padding: 10px 0; font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px; line-height: 1.55; white-space: pre;
+}
+.forma-diff-line { padding: 0 14px; }
+.forma-diff-line.add { background: rgba(16, 161, 34, 0.18); color: #86efac; }
+.forma-diff-line.del { background: rgba(220, 60, 61, 0.18); color: #fca5a5; }
+.forma-diff-line.ctx { color: rgba(236, 236, 236, 0.65); }
 `;
+
+  // Model routing catalog. IDs are the dateless Claude API aliases; the empty
+  // entry hands model choice back to the web client's own picker.
+  var MODEL_CATALOG = [
+    { id: "", label: "Auto" },
+    { id: "claude-opus-5-5", label: "Opus 5.5" },
+    { id: "claude-sonnet-5-5", label: "Sonnet 5.5" },
+    { id: "claude-haiku-5-5", label: "Haiku 5.5" },
+    { id: "claude-fable-5-2", label: "Fable 5.2" },
+  ];
 
   var state = {
     running: false,
@@ -2531,10 +5313,26 @@
     status: null,
     config: null,
     agent: null,
+    recentSummaries: [],
+    seenSummaryIds: new Set(),
+    summaryToastTimer: null,
     toolRecords: new Map(),
     thinkingState: null,
+    thinkingCard: null,
+    reflectState: null,
+    liveStreaming: false,
     liveTicker: null,
     activeGroup: null,
+    slotObs: null,
+    slotContainer: null,
+    brain: null,
+    turnFilesState: null,
+    todos: [],
+    activeQuestion: null,
+    activePlan: null,
+    slashOpen: false,
+    slashMatches: [],
+    slashIdx: 0,
     activeGroupUrl: "",
     lastHref: location.href,
     providers: [],
@@ -2678,8 +5476,14 @@
     var strip = el.toolstrip;
     if (!strip) return;
     if (state.lastHref !== location.href) {
+      var prevHref = state.lastHref || "";
       state.lastHref = location.href;
-      clearInlineActivity();
+      var navigatingNewToChat = /\/new(?:$|\?)/.test(prevHref) && /\/chat\/[0-9a-f-]{8,}/i.test(location.href);
+      var anyRunning = false;
+      state.toolRecords.forEach(function (r) { if (r.state === "running") anyRunning = true; });
+      if (!navigatingNewToChat && !state.liveStreaming && !anyRunning) {
+        clearInlineActivity();
+      }
     }
 
     var anchor = null;
@@ -2690,6 +5494,8 @@
         state.paddedNode.classList.remove("forma-composer-pad");
         state.paddedNode = null;
       }
+      if (el.turnFilesBar) el.turnFilesBar.classList.remove("is-visible");
+      if (el.slashMenu) el.slashMenu.classList.remove("is-open");
       if (!strip.classList.contains("forma-docked-fallback")) {
         strip.classList.add("forma-docked-fallback");
         strip.style.width = "";
@@ -2719,11 +5525,33 @@
     if (Math.abs(x - prev.x) >= 2 || Math.abs(y - prev.y) >= 2 || Math.abs(w - prev.w) >= 2 || state.posKey === "docked") {
       state.lastPos = { x: x, y: y, w: w };
       state.posKey = x + ":" + y + ":" + w;
+      strip.classList.toggle("forma-tight", w < 780);
       strip.classList.toggle("forma-compact", w < 640);
       strip.style.width = w + "px";
       strip.style.transform = "translate3d(" + x + "px, " + y + "px, 0)";
     }
     if (strip.style.display === "none") strip.style.display = "";
+    try {
+      var boxRect = anchor.box.getBoundingClientRect();
+      if (el.turnFilesBar) {
+        var tf = state.turnFilesState;
+        if (tf && Array.isArray(tf.files) && tf.files.length > 0) {
+          el.turnFilesBar.style.width = w + "px";
+          el.turnFilesBar.style.left = x + "px";
+          el.turnFilesBar.style.top = "auto";
+          el.turnFilesBar.style.bottom = Math.max(40, Math.round(vh - boxRect.top + 2)) + "px";
+          el.turnFilesBar.classList.add("is-visible");
+        } else {
+          el.turnFilesBar.classList.remove("is-visible");
+        }
+      }
+      if (el.slashMenu && state.slashOpen) {
+        el.slashMenu.style.left = x + "px";
+        el.slashMenu.style.top = "auto";
+        el.slashMenu.style.bottom = Math.max(44, Math.round(vh - boxRect.top + 6)) + "px";
+      }
+      bindSlashInput(anchor.pm);
+    } catch {}
   }
 
   function scheduleTrack() {
@@ -3127,7 +5955,69 @@
     wp.appendChild(wpBox);
     wp.appendChild(h("span", null, "Route signup via Cloudflare WARP"));
     row.appendChild(wp);
+
+    var vr = h("label", "fr-check");
+    var vrBox = h("input");
+    vrBox.type = "checkbox";
+    vrBox.id = "fr-vault";
+    vr.appendChild(vrBox);
+    vr.appendChild(h("span", null, "Rotate a saved account when signup is gated"));
+    row.appendChild(vr);
     view.appendChild(row);
+
+    view.appendChild(h("div", "fr-sec", "Egress rotation"));
+
+    var ef = h("div", "fr-field");
+    ef.appendChild(h("label", "fr-label", "Egress sources"));
+    var mode = h("select", "fr-select");
+    mode.id = "fr-egressmode";
+    [
+      ["both", "WARP + proxy pool"],
+      ["warp", "WARP only"],
+      ["pool", "Proxy pool only"],
+      ["direct", "Direct only"],
+    ].forEach(function (pair) {
+      var o = h("option", null, pair[1]);
+      o.value = pair[0];
+      mode.appendChild(o);
+    });
+    ef.appendChild(mode);
+    view.appendChild(ef);
+
+    var pf2 = h("div", "fr-field");
+    pf2.appendChild(h("label", "fr-label", "Proxy pool (one per line: host:port or http://user:pass@host:port)"));
+    var poolBox = h("textarea", "fr-input");
+    poolBox.id = "fr-proxypool";
+    poolBox.rows = 4;
+    poolBox.spellcheck = false;
+    poolBox.placeholder = "127.0.0.1:8080\nhttp://user:pass@10.0.0.5:3128";
+    poolBox.style.resize = "vertical";
+    poolBox.style.fontFamily = "ui-monospace, monospace";
+    pf2.appendChild(poolBox);
+    view.appendChild(pf2);
+
+    var egressRow = h("div", "fr-actions");
+    el.egressInfo = h("div", "fr-note", "Egress: not scanned");
+    egressRow.appendChild(el.egressInfo);
+    var scan = h("button", "fr-btn fr-ghost", "Scan egresses");
+    scan.type = "button";
+    scan.addEventListener("click", async function () {
+      scan.disabled = true;
+      el.egressInfo.textContent = "Egress: scanning...";
+      try {
+        var out = await ipc.invoke(CH.egressScan);
+        var items = (out && out.items) || [];
+        var clean = items.filter(function (i) { return i.ok; }).length;
+        var gated = items.filter(function (i) { return i.gated; }).length;
+        el.egressInfo.textContent = "Egress: " + clean + " clean / " + gated + " gated / " + items.length + " total";
+      } catch (err) {
+        el.egressInfo.textContent = "Egress: scan failed";
+      } finally {
+        scan.disabled = false;
+      }
+    });
+    egressRow.appendChild(scan);
+    view.appendChild(egressRow);
 
     var warpRow = h("div", "fr-actions");
     el.warpInfo = h("div", "fr-note", "WARP: checking...");
@@ -3178,7 +6068,9 @@
                   ? "Archiving"
                   : ev.phase === "signup" || ev.phase === "pool" || ev.phase === "pool-hit"
                     ? "Fresh account"
-                    : ev.phase === "switch" || ev.phase === "ready"
+                    : ev.phase === "vault"
+                      ? "Rotating account"
+                      : ev.phase === "switch" || ev.phase === "ready"
                       ? "Switching"
                       : ev.pct > 0
                         ? "Working"
@@ -3274,12 +6166,44 @@
     }
 
     el.acctBox.textContent = "";
-    var list = (state.status && state.status.accounts) || [];
+    var list = [];
+    try {
+      list = (await ipc.invoke(CH.vaultList)) || [];
+    } catch {
+      list = (state.status && state.status.accounts) || [];
+    }
     if (!list.length) {
       el.acctBox.appendChild(h("div", "fr-empty", "Nothing created yet."));
     } else {
       list.forEach(function (a) {
-        el.acctBox.appendChild(row(a.email, (a.orgName || "personal") + " · " + fmtDate(a.createdAt)));
+        var actions = [];
+        if (a.current) {
+          actions.push(h("span", "fr-mini fr-mini-on", "Active"));
+        } else if (a.hasKey && a.valid !== false) {
+          var use = h("button", "fr-mini", "Use");
+          use.type = "button";
+          use.addEventListener("click", async function () {
+            use.disabled = true;
+            use.textContent = "Switching";
+            try {
+              var out = await ipc.invoke(CH.vaultUse, a.email);
+              toast(
+                out && out.ok
+                  ? "Switched to " + (out.name || a.email)
+                  : "Switch failed: " + ((out && out.error) || "unknown"),
+              );
+            } catch (err) {
+              toast("Switch failed: " + String(err && err.message ? err.message : err));
+            } finally {
+              renderAccounts();
+            }
+          });
+          actions.push(use);
+        } else {
+          actions.push(h("span", "fr-mini fr-mini-off", a.hasKey ? "Expired" : "No session"));
+        }
+        var sub = (a.orgId ? "personal" : "no org") + " - " + fmtDate(a.createdAt || a.lastUsedAt);
+        el.acctBox.appendChild(row(a.name || a.email, sub, actions));
       });
     }
   }
@@ -3337,6 +6261,8 @@
       del.type = "button";
       del.addEventListener("click", async function () {
         await ipc.invoke(CH.archiveDelete, a.id);
+        window.postMessage({ __formaDeletedUuids: [a.id] }, "*");
+        toast("Deleted chat");
         renderArchive();
       });
       el.archiveBox.appendChild(
@@ -3413,6 +6339,32 @@
     q("fr-autoswitch").checked = c.autoSwitch !== false;
     var wp = q("fr-warp");
     if (wp) wp.checked = c.useWarp !== false;
+    var vr = q("fr-vault");
+    if (vr) vr.checked = c.vaultRotation !== false;
+    var mode = q("fr-egressmode");
+    if (mode) mode.value = c.egressMode || "both";
+    var poolBox = q("fr-proxypool");
+    if (poolBox) poolBox.value = (c.proxyPool || []).join("\n");
+    if (el.egressInfo) {
+      ipc
+        .invoke(CH.egressList)
+        .then(function (out) {
+          if (!el.egressInfo) return;
+          var items = (out && out.items) || [];
+          var known = items.filter(function (i) { return i.ok !== null; });
+          if (!known.length) {
+            el.egressInfo.textContent = "Egress: not scanned";
+            return;
+          }
+          var clean = items.filter(function (i) { return i.ok; }).length;
+          var gated = items.filter(function (i) { return i.gated; }).length;
+          el.egressInfo.textContent =
+            "Egress: " + clean + " clean / " + gated + " gated" + (out && out.at ? " (cached)" : "");
+        })
+        .catch(function () {
+          if (el.egressInfo) el.egressInfo.textContent = "Egress: unavailable";
+        });
+    }
     if (el.warpInfo) {
       el.warpInfo.textContent = "WARP: checking...";
       ipc
@@ -3443,6 +6395,12 @@
       autoCapture: q("fr-autocapture").checked,
       autoSwitch: q("fr-autoswitch").checked,
       useWarp: q("fr-warp") ? q("fr-warp").checked : true,
+      vaultRotation: q("fr-vault") ? q("fr-vault").checked : true,
+      egressMode: q("fr-egressmode") ? q("fr-egressmode").value : "both",
+      proxyPool: (q("fr-proxypool") ? q("fr-proxypool").value : "")
+        .split(/\r?\n/)
+        .map(function (line) { return line.trim(); })
+        .filter(Boolean),
     };
     try {
       state.config = await ipc.invoke(CH.setConfig, patch);
@@ -3480,7 +6438,8 @@
     var modesRow = h("div", "fr-modes");
     [
       ["full", "Full access"],
-      ["confirm", "Confirm edits"],
+      ["confirm", "Ask edits"],
+      ["plan", "Plan mode"],
       ["read", "Read only"],
     ].forEach(function (def) {
       var mb = h("button", "fr-mode-btn", def[1]);
@@ -3499,6 +6458,68 @@
     });
     el.codeModes = modesRow;
     view.appendChild(modesRow);
+
+    view.appendChild(h("div", "fr-sec", "Model routing"));
+    var modelRow = h("div", "fr-modes");
+    MODEL_CATALOG.forEach(function (def) {
+      var mb = h("button", "fr-mode-btn", def.label);
+      mb.type = "button";
+      mb.dataset.model = def.id;
+      mb.addEventListener("click", async function () {
+        try {
+          state.agent = await ipc.invoke(CH.agentSetConfig, { model: def.id });
+          syncCodeUi();
+          toast("Model: " + def.label);
+        } catch (err) {
+          toast(err?.message || "Failed to set model");
+        }
+      });
+      modelRow.appendChild(mb);
+    });
+    el.codeModels = modelRow;
+    view.appendChild(modelRow);
+
+    view.appendChild(h("div", "fr-sec", "Unlock layers"));
+    var surfaceRow = h("div", "fr-actions");
+    var surfaceLabel = h("label", "fr-check");
+    var surfaceBox = h("input");
+    surfaceBox.type = "checkbox";
+    surfaceBox.id = "fr-code-surface";
+    surfaceBox.addEventListener("change", async function () {
+      try {
+        state.agent = await ipc.invoke(CH.agentSetConfig, { codeSurface: surfaceBox.checked });
+        syncCodeUi();
+        toast(surfaceBox.checked ? "Code surface unlocked" : "Code surface off");
+      } catch (err) {
+        toast(err?.message || "Failed to toggle code surface");
+      }
+    });
+    surfaceLabel.appendChild(surfaceBox);
+    surfaceLabel.appendChild(h("span", null, "Claude Code surface"));
+    surfaceLabel.title = "Answers the claude_code settings probe locally so the code pane initialises on orgs without sync data.";
+    surfaceRow.appendChild(surfaceLabel);
+
+    var limitsLabel = h("label", "fr-check");
+    var limitsBox = h("input");
+    limitsBox.type = "checkbox";
+    limitsBox.id = "fr-limits-unlock";
+    limitsBox.addEventListener("change", async function () {
+      try {
+        state.agent = await ipc.invoke(CH.agentSetConfig, { limitsUnlock: limitsBox.checked });
+        syncCodeUi();
+        toast(limitsBox.checked ? "Limit gates neutralised" : "Limit gates restored");
+      } catch (err) {
+        toast(err?.message || "Failed to toggle limit gates");
+      }
+    });
+    limitsLabel.appendChild(limitsBox);
+    limitsLabel.appendChild(h("span", null, "Neutralise limit gates"));
+    limitsLabel.title = "Rewrites usage/limit responses that report the account as rate limited.";
+    surfaceRow.appendChild(limitsLabel);
+
+    view.appendChild(surfaceRow);
+    el.codeSurface = surfaceBox;
+    el.limitsUnlock = limitsBox;
 
     view.appendChild(h("div", "fr-sec", "Working folder"));
     el.codeWorkspace = h("div", "fr-row-path", "…");
@@ -3525,6 +6546,45 @@
     wsActs.appendChild(openBtn);
     wsActs.appendChild(resetShellBtn);
     view.appendChild(wsActs);
+
+    view.appendChild(h("div", "fr-sec", "Progress summary cadence"));
+    var cadRow = h("div", "fr-cadence-row");
+    cadRow.appendChild(h("span", "fr-note", "Write a silent progress summary every N commands (never pauses the run):"));
+    var cadSel = h("select", "fr-select");
+    cadSel.id = "fr-summary-cadence";
+    [
+      [5, "5 commands (default)"],
+      [10, "10 commands"],
+      [1, "1 command"],
+      [2, "2 commands"],
+      [3, "3 commands"],
+      [4, "4 commands"],
+      [6, "6 commands"],
+      [8, "8 commands"],
+    ].forEach(function (opt) {
+      var o = document.createElement("option");
+      o.value = String(opt[0]);
+      o.textContent = opt[1];
+      cadSel.appendChild(o);
+    });
+    cadSel.addEventListener("change", async function () {
+      try {
+        var n = Math.min(10, Math.max(1, Number(cadSel.value) || 5));
+        state.agent = await ipc.invoke(CH.agentSetConfig, { summaryEveryN: n });
+        syncCodeUi();
+        toast("Progress summary cadence: every " + n + (n === 1 ? " command" : " commands"));
+      } catch (err) {
+        toast(err?.message || "Failed to update summary cadence");
+      }
+    });
+    el.codeSummaryCadence = cadSel;
+    cadRow.appendChild(cadSel);
+    view.appendChild(cadRow);
+
+    view.appendChild(h("div", "fr-sec", "Recent Command Summaries"));
+    el.codeSummaryHistory = h("div");
+    el.codeSummaryHistory.id = "fr-summary-history";
+    view.appendChild(el.codeSummaryHistory);
 
     view.appendChild(h("div", "fr-sec", "System prompt (injected automatically on 1st message)"));
     var promptArea = h("textarea", "fr-textarea");
@@ -3574,36 +6634,598 @@
     view.appendChild(saveActs);
 
     view.appendChild(h("div", "fr-sec", "Skills & MCP Servers"));
+
+    var skillCard = h("div", "fr-skill-card");
+    var skillHead = h("div", "fr-skill-card-head");
+    var skillTitleEl = h("span", null, "Create / Import Custom Skill");
+    var skillCancelEditBtn = h("button", "fr-mini", "Cancel edit");
+    skillCancelEditBtn.type = "button";
+    skillCancelEditBtn.style.display = "none";
+    skillHead.appendChild(skillTitleEl);
+    skillHead.appendChild(skillCancelEditBtn);
+    skillCard.appendChild(skillHead);
+
+    var skillNameIn = h("input", "fr-input");
+    skillNameIn.id = "fr-skill-name";
+    skillNameIn.placeholder = "Skill name (e.g. Code Reviewer)";
+    var skillDescIn = h("input", "fr-input");
+    skillDescIn.id = "fr-skill-desc";
+    skillDescIn.placeholder = "Short description (optional)";
+    var skillBodyIn = h("textarea", "fr-textarea");
+    skillBodyIn.id = "fr-skill-body";
+    skillBodyIn.style.minHeight = "96px";
+    skillBodyIn.placeholder = "Write SKILL.md instructions or import a .md file…";
+
+    var skillActLabel = h("label", "fr-check");
+    var skillActCheck = h("input");
+    skillActCheck.type = "checkbox";
+    skillActCheck.id = "fr-skill-activate";
+    skillActCheck.checked = true;
+    skillActLabel.appendChild(skillActCheck);
+    skillActLabel.appendChild(h("span", null, "Activate immediately"));
+
+    var skillFileInput = h("input");
+    skillFileInput.type = "file";
+    skillFileInput.accept = ".md,.markdown,.txt";
+    skillFileInput.style.display = "none";
+
+    var skillActs = h("div", "fr-actions");
+    skillActs.style.marginTop = "2px";
+    var importSkillBtn = h("button", "fr-btn", "Import .md");
+    importSkillBtn.type = "button";
+    importSkillBtn.addEventListener("click", function () {
+      skillFileInput.value = "";
+      skillFileInput.click();
+    });
+    skillFileInput.addEventListener("change", async function () {
+      var f = skillFileInput.files && skillFileInput.files[0];
+      if (!f) return;
+      try {
+        var txt = await f.text();
+        var cleanTxt = String(txt || "").trim();
+        var fm = cleanTxt.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n([\s\S]*)$/);
+        var parsedName = "";
+        var parsedDesc = "";
+        var bodyTxt = cleanTxt;
+        if (fm) {
+          var nmMatch = fm[1].match(/^name:\s*(.+)$/m);
+          var dsMatch = fm[1].match(/^description:\s*(.+)$/m);
+          if (nmMatch) parsedName = nmMatch[1].trim().replace(/^["']|["']$/g, "");
+          if (dsMatch) parsedDesc = dsMatch[1].trim().replace(/^["']|["']$/g, "");
+          bodyTxt = fm[2].trim();
+        }
+        if (!parsedName) {
+          parsedName = String(f.name || "Imported Skill").replace(/\.(md|markdown|txt)$/i, "");
+        }
+        skillNameIn.value = parsedName;
+        if (parsedDesc) skillDescIn.value = parsedDesc;
+        skillBodyIn.value = bodyTxt;
+        toast("Imported " + f.name);
+      } catch (err) {
+        toast(err?.message || "Failed to read .md file");
+      }
+    });
+
+    var saveSkillBtn = h("button", "fr-btn fr-primary", "Save Custom Skill");
+    saveSkillBtn.id = "fr-skill-save-btn";
+    saveSkillBtn.type = "button";
+
+    function resetSkillForm() {
+      state.editingSkillId = null;
+      skillTitleEl.textContent = "Create / Import Custom Skill";
+      skillCancelEditBtn.style.display = "none";
+      skillNameIn.value = "";
+      skillDescIn.value = "";
+      skillBodyIn.value = "";
+      skillActCheck.checked = true;
+      saveSkillBtn.textContent = "Save Custom Skill";
+    }
+    skillCancelEditBtn.addEventListener("click", resetSkillForm);
+
+    saveSkillBtn.addEventListener("click", async function () {
+      var nm = skillNameIn.value.trim();
+      var desc = skillDescIn.value.trim();
+      var inst = skillBodyIn.value.trim();
+      if (!nm) { skillNameIn.focus(); toast("Enter a skill name"); return; }
+      if (!inst) { skillBodyIn.focus(); toast("Enter skill instructions"); return; }
+      try {
+        await ipc.invoke(CH.agentSkillCreate, {
+          id: state.editingSkillId || undefined,
+          name: nm,
+          description: desc || undefined,
+          instructions: inst,
+          activate: !!skillActCheck.checked,
+        });
+        resetSkillForm();
+        await refreshAgent();
+        toast("Skill saved: " + nm);
+      } catch (err) {
+        toast(err?.message || "Failed to save skill");
+      }
+    });
+
+    el.skillForm = {
+      card: skillCard,
+      titleEl: skillTitleEl,
+      cancelBtn: skillCancelEditBtn,
+      nameIn: skillNameIn,
+      descIn: skillDescIn,
+      bodyIn: skillBodyIn,
+      actCheck: skillActCheck,
+      saveBtn: saveSkillBtn,
+    };
+
+    skillActs.appendChild(saveSkillBtn);
+    skillActs.appendChild(importSkillBtn);
+    skillCard.appendChild(skillNameIn);
+    skillCard.appendChild(skillDescIn);
+    skillCard.appendChild(skillBodyIn);
+    skillCard.appendChild(skillActLabel);
+    skillCard.appendChild(skillFileInput);
+    skillCard.appendChild(skillActs);
+    view.appendChild(skillCard);
+
     el.codeIntegrations = h("div");
     view.appendChild(el.codeIntegrations);
   }
 
   var TOOL_VERBS = {
     run_command: ["Running command", "Ran command"],
-    edit_file: ["Editing file", "Edited file"],
-    multi_edit: ["Multi-editing file", "Patched file"],
-    write_file: ["Writing file", "Wrote file"],
+    Bash: ["Running command", "Ran command"],
+    bash: ["Running command", "Ran command"],
+    BashTool: ["Running command", "Ran command"],
+    PowerShell: ["Running command", "Ran command"],
+    edit_file: ["Editing", "Edited"],
+    Edit: ["Editing", "Edited"],
+    edit: ["Editing", "Edited"],
+    multi_edit: ["Editing", "Edited"],
+    MultiEdit: ["Editing", "Edited"],
+    write_file: ["Creating", "Created"],
+    Write: ["Creating", "Created"],
+    write: ["Creating", "Created"],
     write_files: ["Writing files", "Wrote files"],
-    read_file: ["Reading file", "Viewed file"],
-    read_files: ["Reading files", "Viewed files"],
-    list_files: ["Listing folder", "Listed folder"],
-    directory_tree: ["Mapping tree", "Mapped folder"],
+    read_file: ["Reading", "Read"],
+    Read: ["Reading", "Read"],
+    read: ["Reading", "Read"],
+    read_files: ["Reading files", "Read files"],
+    list_files: ["Listing directory contents", "Listed directory contents"],
+    LS: ["Listing directory contents", "Listed directory contents"],
+    directory_tree: ["Mapping tree", "Mapped tree"],
     search_files: ["Searching files", "Searched files"],
+    grep: ["Searching files", "Searched files"],
+    Grep: ["Searching files", "Searched files"],
     find_files: ["Finding files", "Found files"],
+    glob: ["Finding files", "Found files"],
+    Glob: ["Finding files", "Found files"],
     file_info: ["Checking file", "Checked file"],
     create_directory: ["Creating folder", "Created folder"],
     copy_file: ["Copying file", "Copied file"],
     move_file: ["Moving file", "Moved file"],
-    system_info: ["Inspecting system", "Inspected system"],
+    system_info: ["Checking installed runtime versions", "Checked installed runtime versions"],
     batch_actions: ["Running parallel batch", "Completed batch"],
     web_fetch: ["Fetching web resource", "Fetched resource"],
+    WebFetch: ["Fetching web resource", "Fetched resource"],
     create_skill: ["Creating skill", "Created skill"],
     list_skills: ["Checking skills", "Listed skills"],
     update_self_memory: ["Updating memory", "Saved memory"],
     create_mcp_server: ["Connecting MCP server", "Connected MCP server"],
     connect_app: ["Linking app", "Linked app"],
     open_app_settings: ["Opening settings", "Opened settings"],
+    brain_write: ["Updating OptiGehirn", "Saved to OptiGehirn"],
+    brain_read: ["Reading OptiGehirn", "Read OptiGehirn"],
+    brain_search: ["Searching OptiGehirn", "Searched OptiGehirn"],
+    ask_user_question: ["Asking a question", "Asked a question"],
+    AskUserQuestion: ["Asking a question", "Asked a question"],
+    todo_write: ["Updating the plan", "Updated tasks"],
+    TodoWrite: ["Updating the plan", "Updated tasks"],
+    enter_plan_mode: ["Starting a plan", "Entered plan mode"],
+    EnterPlanMode: ["Starting a plan", "Entered plan mode"],
+    exit_plan_mode: ["Proposing a plan", "Proposed plan"],
+    ExitPlanMode: ["Proposing a plan", "Proposed plan"],
+    propose_plan: ["Proposing a plan", "Proposed plan"],
   };
+
+  function svgBrain() {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">' +
+      '<path d="M9.5 4.5a3 3 0 0 0-5.2 2A3.2 3.2 0 0 0 3 11.7a3.2 3.2 0 0 0 1.8 5.2A3 3 0 0 0 9.5 19.5V4.5Z"/>' +
+      '<path d="M14.5 4.5a3 3 0 0 1 5.2 2A3.2 3.2 0 0 1 21 11.7a3.2 3.2 0 0 1-1.8 5.2 3 3 0 0 1-4.7 2.6V4.5Z"/>' +
+      '<path d="M9.5 8.5h-2M9.5 14h-2.5M14.5 8.5h2M14.5 14h2.5"/>' +
+      '</svg>';
+  }
+
+  function cdsDotsHtml() {
+    return '<span class="forma-spinner" aria-hidden="true"></span>';
+  }
+
+  function rowIconHtml(stateName, toolName) {
+    if (stateName === "running") return cdsDotsHtml();
+    return '<span class="forma-row-dot' + (stateName === "error" ? " is-err" : "") + '" aria-hidden="true"></span>';
+  }
+
+  function formatElapsedCompact(ms) {
+    var sec = Math.max(0, Math.floor((ms || 0) / 1000));
+    if (sec >= 60) {
+      var m = Math.floor(sec / 60);
+      var s = sec % 60;
+      return m + "m " + (s < 10 ? "0" : "") + s + "s";
+    }
+    return ((ms || 0) / 1000).toFixed(1) + "s";
+  }
+
+  function findChatSendButton() {
+    var btns = document.querySelectorAll('button[aria-label*="Send" i], button[data-testid*="send" i], button[type="submit"]');
+    for (var i = 0; i < btns.length; i += 1) {
+      if (!btns[i].closest("#fr-root")) return btns[i];
+    }
+    return null;
+  }
+
+  function sendChatMessage(text) {
+    var pm = document.querySelector(".ProseMirror");
+    if (!pm) return false;
+    try {
+      pm.focus();
+      var sel = window.getSelection();
+      var range = document.createRange();
+      range.selectNodeContents(pm);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand("insertText", false, String(text || ""));
+    } catch {
+      pm.textContent = String(text || "");
+      pm.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    setTimeout(function () {
+      var sb = findChatSendButton();
+      if (sb && !sb.disabled) sb.click();
+      else {
+        pm.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      }
+    }, 90);
+    return true;
+  }
+
+  function renderQuestionCard(card) {
+    var slot = resolveAssistantMount();
+    if (!slot || !card || !Array.isArray(card.questions)) return;
+    state.activeQuestion = card;
+    slot.querySelectorAll(".forma-q-card").forEach(function (n) { n.remove(); });
+    var wrap = h("div", "forma-q-card");
+    wrap.dataset.requestId = card.requestId || "";
+    var answers = {};
+    var otherTexts = {};
+    var blocks = [];
+
+    card.questions.forEach(function (q, qIdx) {
+      var blk = h("div", "forma-q-block");
+      if (q.header) blk.appendChild(h("div", "forma-q-header", q.header));
+      blk.appendChild(h("div", "forma-q-text", q.question));
+      var optsEl = h("div", "forma-q-opts");
+      answers[qIdx] = q.multiSelect ? [] : "";
+
+      q.options.forEach(function (opt) {
+        var btn = h("button", "forma-q-opt");
+        btn.type = "button";
+        btn.appendChild(h("span", "forma-q-opt-lbl", opt.label));
+        if (opt.description) btn.appendChild(h("span", "forma-q-opt-desc", opt.description));
+        btn.addEventListener("click", function () {
+          if (q.multiSelect) {
+            var arr = answers[qIdx];
+            var ix = arr.indexOf(opt.label);
+            if (ix >= 0) { arr.splice(ix, 1); btn.classList.remove("is-selected"); }
+            else { arr.push(opt.label); btn.classList.add("is-selected"); }
+          } else {
+            optsEl.querySelectorAll(".forma-q-opt").forEach(function (b) { b.classList.remove("is-selected"); });
+            btn.classList.add("is-selected");
+            answers[qIdx] = opt.label;
+          }
+        });
+        optsEl.appendChild(btn);
+      });
+
+      var otherIn = document.createElement("input");
+      otherIn.type = "text";
+      otherIn.className = "forma-q-other";
+      otherIn.placeholder = "Other (type custom answer)…";
+      otherIn.addEventListener("input", function () {
+        otherTexts[qIdx] = otherIn.value.trim();
+        if (!q.multiSelect && otherTexts[qIdx]) {
+          optsEl.querySelectorAll(".forma-q-opt").forEach(function (b) { b.classList.remove("is-selected"); });
+          answers[qIdx] = "";
+        }
+      });
+      optsEl.appendChild(otherIn);
+      blk.appendChild(optsEl);
+      blocks.push(blk);
+      wrap.appendChild(blk);
+    });
+
+    var foot = h("div", "forma-q-foot");
+    var skipBtn = h("button", "forma-q-btn", "Skip");
+    skipBtn.type = "button";
+    skipBtn.addEventListener("click", function () {
+      wrap.innerHTML = '<div class="forma-q-submitted">Skipped clarification questions.</div>';
+    });
+    var subBtn = h("button", "forma-q-btn primary", "Submit answers");
+    subBtn.type = "button";
+    subBtn.addEventListener("click", function () {
+      var summaryLines = [];
+      card.questions.forEach(function (q, qIdx) {
+        var val = otherTexts[qIdx]
+          ? (Array.isArray(answers[qIdx]) ? answers[qIdx].concat([otherTexts[qIdx]]).join(", ") : otherTexts[qIdx])
+          : (Array.isArray(answers[qIdx]) ? answers[qIdx].join(", ") : (answers[qIdx] || q.options[0]?.label || ""));
+        summaryLines.push((q.header || q.question) + ": " + val);
+      });
+      var formatted = "[FORMA_QUESTION_ANSWER]\n" + summaryLines.join("\n") + "\nProceed cleanly based on these selections.";
+      wrap.innerHTML = '<div class="forma-q-submitted">✓ Answered: ' + summaryLines.join(" · ").replace(/</g, "&lt;") + "</div>";
+      sendChatMessage(formatted);
+    });
+    foot.appendChild(skipBtn);
+    foot.appendChild(subBtn);
+    wrap.appendChild(foot);
+    slot.appendChild(wrap);
+  }
+
+  function renderPlanCard(proposal) {
+    var slot = resolveAssistantMount();
+    if (!slot || !proposal) return;
+    state.activePlan = proposal;
+    slot.querySelectorAll(".forma-plan-card").forEach(function (n) { n.remove(); });
+    var wrap = h("div", "forma-plan-card is-open");
+    var head = h("button", "forma-plan-head");
+    head.type = "button";
+    head.innerHTML = svgPen() + '<span>' + (proposal.title || "Proposed plan").replace(/</g, "&lt;") + '</span><span style="margin-left:auto;opacity:.6">▾</span>';
+    head.addEventListener("click", function () { wrap.classList.toggle("is-open"); });
+    var body = h("div", "forma-plan-body", proposal.plan || "");
+    var foot = h("div", "forma-plan-foot");
+    var keepBtn = h("button", "forma-q-btn", "Keep planning");
+    keepBtn.type = "button";
+    keepBtn.addEventListener("click", function () {
+      sendChatMessage("Keep refining the plan — let's adjust before implementing.");
+    });
+    var approveBtn = h("button", "forma-q-btn primary", "Approve plan");
+    approveBtn.type = "button";
+    approveBtn.addEventListener("click", async function () {
+      try {
+        state.agent = await ipc.invoke(CH.agentSetConfig, { mode: "full" });
+        syncCodeUi();
+      } catch {}
+      approveBtn.disabled = true;
+      approveBtn.textContent = "Approved ✓";
+      wrap.classList.remove("is-open");
+      sendChatMessage("Plan approved (Full access enabled). Implement the proposed plan step-by-step now.");
+    });
+    foot.appendChild(keepBtn);
+    foot.appendChild(approveBtn);
+    wrap.appendChild(head);
+    wrap.appendChild(body);
+    wrap.appendChild(foot);
+    slot.appendChild(wrap);
+  }
+
+  function renderTodosCard(todos) {
+    var slot = resolveAssistantMount();
+    if (!slot) return;
+    state.todos = Array.isArray(todos) ? todos : [];
+    var card = slot.querySelector(":scope > .forma-todo-card");
+    if (!state.todos.length) {
+      if (card) card.remove();
+      return;
+    }
+    if (!card) {
+      card = h("div", "forma-todo-card");
+      slot.appendChild(card);
+    }
+    card.textContent = "";
+    state.todos.forEach(function (t) {
+      var item = h("div", "forma-todo-item is-" + (t.status || "pending"));
+      var chk = h("span", "forma-todo-check", t.status === "completed" ? "✓" : t.status === "in_progress" ? "●" : "");
+      var txt = t.status === "in_progress" && t.activeForm ? t.activeForm : t.content;
+      item.appendChild(chk);
+      item.appendChild(h("span", null, txt));
+      card.appendChild(item);
+    });
+  }
+
+  async function openDiffModal(relPath) {
+    var modal = el.diffModal;
+    if (!modal) return;
+    var activeChatId = (location.pathname.match(/\/chat\/([a-f0-9-]{8,})/i) || [])[1] || "default";
+    var data = null;
+    try { data = await ipc.invoke(CH.agentFileDiff, { chatId: activeChatId, path: relPath }); } catch {}
+    if (!data) {
+      try { data = await ipc.invoke(CH.agentFileDiff, { chatId: "default", path: relPath }); } catch {}
+    }
+    var titleEl = modal.querySelector(".forma-diff-title");
+    var statsEl = modal.querySelector(".forma-diff-stats");
+    var bodyEl = modal.querySelector(".forma-diff-body");
+    if (titleEl) titleEl.textContent = relPath;
+    if (statsEl) {
+      statsEl.innerHTML = data
+        ? '<span class="forma-diff-add">+' + (data.added || 0) + '</span> <span class="forma-diff-del">-' + (data.removed || 0) + "</span>"
+        : "";
+    }
+    if (bodyEl) {
+      bodyEl.textContent = "";
+      if (!data) {
+        bodyEl.appendChild(h("div", "forma-diff-line ctx", "Diff snapshot unavailable."));
+      } else {
+        var beforeLines = String(data.before || "").split(/\r?\n/);
+        var afterLines = String(data.after || "").split(/\r?\n/);
+        var maxLines = Math.min(260, Math.max(beforeLines.length, afterLines.length));
+        if (!data.before) {
+          afterLines.slice(0, 260).forEach(function (l) { bodyEl.appendChild(h("div", "forma-diff-line add", "+ " + l)); });
+        } else {
+          for (var i = 0; i < maxLines; i += 1) {
+            var bL = beforeLines[i];
+            var aL = afterLines[i];
+            if (bL === aL) {
+              if (aL !== undefined) bodyEl.appendChild(h("div", "forma-diff-line ctx", "  " + aL));
+            } else {
+              if (bL !== undefined) bodyEl.appendChild(h("div", "forma-diff-line del", "- " + bL));
+              if (aL !== undefined) bodyEl.appendChild(h("div", "forma-diff-line add", "+ " + aL));
+            }
+          }
+        }
+      }
+    }
+    modal.classList.add("is-open");
+  }
+
+  function renderTurnFilesBar() {
+    var bar = el.turnFilesBar;
+    if (!bar) return;
+    var tf = state.turnFilesState;
+    if (!tf || !Array.isArray(tf.files) || !tf.files.length) {
+      bar.classList.remove("is-visible");
+      trackButton();
+      return;
+    }
+    var count = tf.files.length;
+    var allCreated = tf.files.every(function (f) { return f.action === "created"; });
+    var verb = allCreated ? "Created" : "Edited";
+    var lbl = bar.querySelector(".forma-tf-label");
+    if (lbl) lbl.textContent = verb + " " + count + (count === 1 ? " file" : " files");
+    var tots = bar.querySelector(".forma-tf-totals");
+    if (tots) {
+      tots.innerHTML =
+        '<span class="forma-diff-add">+' + (tf.totals?.added || 0) + "</span>" +
+        '<span class="forma-diff-del">-' + (tf.totals?.removed || 0) + "</span>";
+    }
+    var listEl = bar.querySelector(".forma-tf-list");
+    if (listEl) {
+      listEl.textContent = "";
+      tf.files.forEach(function (f) {
+        var rowBtn = h("button", "forma-tf-row");
+        rowBtn.type = "button";
+        rowBtn.appendChild(h("span", "forma-tf-path", f.path));
+        var dSpan = h("span", "forma-tf-totals");
+        dSpan.innerHTML = '<span class="forma-diff-add">+' + (f.added || 0) + '</span><span class="forma-diff-del">-' + (f.removed || 0) + "</span>";
+        rowBtn.appendChild(dSpan);
+        rowBtn.addEventListener("click", function () { openDiffModal(f.path); });
+        listEl.appendChild(rowBtn);
+      });
+    }
+    bar.classList.add("is-visible");
+    trackButton();
+  }
+
+  var SLASH_COMMANDS = [
+    { cmd: "/plan", desc: "Switch to Plan mode (inspect read-only before coding)", action: "mode", val: "plan" },
+    { cmd: "/full", desc: "Switch to Full access (bypass confirmations)", action: "mode", val: "full" },
+    { cmd: "/ask", desc: "Switch to Ask edits confirmation mode", action: "mode", val: "confirm" },
+    { cmd: "/read", desc: "Switch to Read-only inspection mode", action: "mode", val: "read" },
+    { cmd: "/undo", desc: "Undo all file edits from the current turn", action: "undo" },
+    { cmd: "/files", desc: "Toggle the Edited files bar", action: "toggleFiles" },
+    { cmd: "/skills", desc: "Open Forma Code skills & integrations", action: "openTab", val: "code" },
+    { cmd: "/tools", desc: "Open Forma Code workspace & tool settings", action: "openTab", val: "code" },
+    { cmd: "/checkpoint 5", desc: "Write a progress summary every 5 commands (no pause)", action: "cadence", val: 5 },
+    { cmd: "/checkpoint 10", desc: "Write a progress summary every 10 commands (no pause)", action: "cadence", val: 10 },
+    { cmd: "/clear-files", desc: "Dismiss the edited files bar", action: "clearFiles" },
+    { cmd: "/compact", desc: "Ask Claude to summarize & continue cleanly", action: "prompt", val: "Summarize our exact progress cleanly in 5 bullets and confirm the next action." },
+  ];
+
+  async function runSlashCommand(item) {
+    if (!item) return;
+    var pm = document.querySelector(".ProseMirror");
+    if (pm) {
+      pm.focus();
+      try {
+        var sel = window.getSelection();
+        var r = document.createRange();
+        r.selectNodeContents(pm);
+        sel.removeAllRanges();
+        sel.addRange(r);
+        document.execCommand("insertText", false, "");
+      } catch {}
+    }
+    state.slashOpen = false;
+    if (el.slashMenu) el.slashMenu.classList.remove("is-open");
+
+    if (item.action === "mode") {
+      state.agent = await ipc.invoke(CH.agentSetConfig, { mode: item.val });
+      syncCodeUi();
+      toast("Mode: " + item.cmd.slice(1));
+    } else if (item.action === "undo") {
+      var chatId = (location.pathname.match(/\/chat\/([a-f0-9-]{8,})/i) || [])[1] || "default";
+      var res = await ipc.invoke(CH.agentUndoTurn, { chatId });
+      toast("Restored " + ((res?.restored?.length || 0) + (res?.removed?.length || 0)) + " file(s)");
+    } else if (item.action === "toggleFiles") {
+      if (el.turnFilesBar) el.turnFilesBar.classList.toggle("is-expanded");
+    } else if (item.action === "clearFiles") {
+      var cid = (location.pathname.match(/\/chat\/([a-f0-9-]{8,})/i) || [])[1] || "default";
+      await ipc.invoke(CH.agentClearTurnFiles, cid);
+    } else if (item.action === "openTab") {
+      state.tab = item.val;
+      openPanel();
+    } else if (item.action === "cadence") {
+      state.agent = await ipc.invoke(CH.agentSetConfig, { summaryEveryN: item.val });
+      syncCodeUi();
+      toast("Pause & Reflect cadence: every " + item.val + " commands");
+    } else if (item.action === "prompt") {
+      sendChatMessage(item.val);
+    }
+  }
+
+  function renderSlashMenu(query) {
+    var menu = el.slashMenu;
+    if (!menu) return;
+    var q = String(query || "").toLowerCase();
+    var matches = SLASH_COMMANDS.filter(function (c) { return c.cmd.toLowerCase().startsWith(q) || c.desc.toLowerCase().includes(q.slice(1)); });
+    state.slashMatches = matches;
+    if (!matches.length) {
+      state.slashOpen = false;
+      menu.classList.remove("is-open");
+      return;
+    }
+    if (state.slashIdx >= matches.length) state.slashIdx = 0;
+    menu.textContent = "";
+    matches.forEach(function (it, idx) {
+      var btn = h("button", "forma-slash-item" + (idx === state.slashIdx ? " is-active" : ""));
+      btn.type = "button";
+      btn.appendChild(h("span", "forma-slash-cmd", it.cmd));
+      btn.appendChild(h("span", "forma-slash-desc", it.desc));
+      btn.addEventListener("mousedown", function (e) { e.preventDefault(); });
+      btn.addEventListener("click", function () { runSlashCommand(it); });
+      menu.appendChild(btn);
+    });
+    state.slashOpen = true;
+    menu.classList.add("is-open");
+  }
+
+  function bindSlashInput(pm) {
+    if (!pm || pm.dataset.formaSlashBound === "1") return;
+    pm.dataset.formaSlashBound = "1";
+    pm.addEventListener("input", function () {
+      var txt = (pm.innerText || "").trim();
+      if (txt.startsWith("/") && !txt.includes("\n") && txt.length <= 24) {
+        renderSlashMenu(txt);
+        trackButton();
+      } else if (state.slashOpen) {
+        state.slashOpen = false;
+        if (el.slashMenu) el.slashMenu.classList.remove("is-open");
+      }
+    });
+    pm.addEventListener("keydown", function (e) {
+      if (!state.slashOpen || !state.slashMatches.length) return;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.slashIdx = (state.slashIdx + 1) % state.slashMatches.length;
+        renderSlashMenu((pm.innerText || "").trim());
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.slashIdx = (state.slashIdx - 1 + state.slashMatches.length) % state.slashMatches.length;
+        renderSlashMenu((pm.innerText || "").trim());
+      } else if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        e.stopPropagation();
+        runSlashCommand(state.slashMatches[state.slashIdx]);
+      } else if (e.key === "Escape") {
+        state.slashOpen = false;
+        if (el.slashMenu) el.slashMenu.classList.remove("is-open");
+      }
+    }, true);
+  }
 
   function svgTerm() { return '<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M4.8 6.5 7 8.4 4.8 10.3M8.2 10.3h3" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>'; }
   function svgPen() { return '<svg viewBox="0 0 16 16"><path d="M10.8 2.6a1.4 1.4 0 0 1 2 2l-7 7L3 12.5l.9-2.8 7-7Z" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>'; }
@@ -3619,17 +7241,18 @@
   function svgSys() { return '<svg viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M6.2 2v2M9.8 2v2M6.2 12v2M9.8 12v2M2 6.2h2M2 9.8h2M12 6.2h2M12 9.8h2" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round"/></svg>'; }
 
   function toolKind(name) {
-    if (name === "run_command") return "cmd";
+    if (["run_command", "Bash", "bash", "BashTool", "PowerShell"].includes(name)) return "cmd";
     if (name === "batch_actions") return "batch";
-    if (name === "web_fetch") return "web";
-    if (name === "open_app_settings") return "settings";
-    if (["create_skill", "list_skills", "update_self_memory"].includes(name)) return "skill";
+    if (["web_fetch", "WebFetch"].includes(name)) return "web";
+    if (["open_app_settings", "ask_user_question", "AskUserQuestion", "enter_plan_mode", "EnterPlanMode", "exit_plan_mode", "ExitPlanMode", "propose_plan"].includes(name)) return "settings";
+    if (["create_skill", "list_skills", "update_self_memory", "todo_write", "TodoWrite"].includes(name)) return "skill";
     if (["create_mcp_server", "connect_app"].includes(name)) return "connect";
-    if (["edit_file", "multi_edit"].includes(name)) return "edit";
-    if (["write_file", "write_files", "create_directory", "copy_file", "move_file"].includes(name)) return "write";
-    if (["read_file", "read_files", "file_info"].includes(name)) return "read";
-    if (["search_files", "find_files"].includes(name)) return "search";
-    if (["list_files", "directory_tree"].includes(name)) return "folder";
+    if (["edit_file", "Edit", "edit", "multi_edit", "MultiEdit"].includes(name)) return "edit";
+    if (["write_file", "Write", "write", "write_files", "create_directory", "copy_file", "move_file"].includes(name)) return "write";
+    if (["read_file", "Read", "read", "read_files", "file_info"].includes(name)) return "read";
+    if (["search_files", "grep", "Grep", "find_files", "glob", "Glob"].includes(name)) return "search";
+    if (["list_files", "LS", "directory_tree"].includes(name)) return "folder";
+    if (["brain_write", "brain_read", "brain_search"].includes(name)) return "brain";
     return "sys";
   }
 
@@ -3646,6 +7269,7 @@
     if (k === "read") return svgEye();
     if (k === "search") return svgFind();
     if (k === "folder") return svgDir();
+    if (k === "brain") return svgBrain();
     return svgSys();
   }
 
@@ -3665,33 +7289,205 @@
     return s.length > 52 ? s.slice(0, 52) + "…" : s;
   }
 
+  var TOOL_SHORT = {
+    run_command: "Bash", Bash: "Bash", bash: "Bash", BashTool: "Bash", PowerShell: "Bash",
+    read_file: "Read", read_files: "Read", Read: "Read", read: "Read",
+    write_file: "Write", write_files: "Write", Write: "Write", write: "Write",
+    edit_file: "Edit", multi_edit: "Edit", Edit: "Edit", edit: "Edit", MultiEdit: "Edit",
+    list_files: "List", LS: "List", directory_tree: "Tree",
+    search_files: "Grep", grep: "Grep", Grep: "Grep",
+    find_files: "Glob", glob: "Glob", Glob: "Glob",
+    file_info: "Info", system_info: "System", batch_actions: "Batch",
+    web_fetch: "Fetch", WebFetch: "Fetch",
+    brain_read: "Brain", brain_write: "Brain", brain_search: "Brain",
+    todo_write: "Todo", TodoWrite: "Todo",
+    ask_user_question: "Ask", AskUserQuestion: "Ask",
+    create_skill: "Skill", list_skills: "Skill", update_self_memory: "Memory",
+    create_mcp_server: "MCP", connect_app: "App", open_app_settings: "App",
+    enter_plan_mode: "Plan", exit_plan_mode: "Plan", propose_plan: "Plan",
+  };
+
+  function toolShort(name) {
+    return TOOL_SHORT[name] || String(name || "tool").replace(/_/g, " ");
+  }
+
   function formatRowLabel(rec) {
     var a = rec.args || {};
-    var tgt = a.name || a.app || a.url || a.target || a.path || (Array.isArray(a.paths) ? a.paths.length + " files" : "") || a.destination || a.query || a.pattern || "";
-    var cleanTgt = String(tgt || "").replace(/\s+/g, " ").trim();
-    if (cleanTgt.length > 60) cleanTgt = cleanTgt.slice(0, 60) + "…";
-    if (rec.name === "run_command") {
-      return (rec.state === "running" ? "Running command" : "Run command") + " · " + describeCommand(a.command, a.purpose);
+    var name = rec.name || "";
+    var raw = "";
+    if (["run_command", "Bash", "bash", "BashTool", "PowerShell"].includes(name)) {
+      raw = a.command || a.purpose || "";
+    } else if (["web_fetch", "WebFetch"].includes(name)) {
+      raw = a.url || a.query || "";
+    } else if (["search_files", "grep", "Grep", "find_files", "glob", "Glob"].includes(name)) {
+      raw = a.pattern || a.query || a.path || "";
+    } else if (["todo_write", "TodoWrite"].includes(name)) {
+      raw = Array.isArray(a.todos) ? a.todos.length + " tasks" : "";
+    } else if (["ask_user_question", "AskUserQuestion"].includes(name)) {
+      raw = a.question || "";
+    } else if (["brain_read", "brain_write", "brain_search"].includes(name)) {
+      raw = a.query || a.label || a.id || "";
+    } else {
+      raw = a.path || a.name || a.app || a.target || a.destination || a.query || a.pattern ||
+        (Array.isArray(a.paths) ? a.paths.length + " files" : "") || "";
     }
-    var pair = TOOL_VERBS[rec.name] || [rec.name, rec.name];
-    var verb = rec.state === "running" ? pair[0] : pair[1];
-    return cleanTgt ? verb + " · " + cleanTgt : verb;
+    raw = String(raw || "").replace(/\s+/g, " ").trim();
+    if (raw.length > 92) raw = raw.slice(0, 92) + "…";
+    return raw;
+  }
+
+  function ensureSlotChildrenOrder(slot) {
+    if (!slot || !slot.isConnected) return;
+    var thinkCard = slot.querySelector(":scope > .forma-thinking-card");
+    if (thinkCard && slot.firstElementChild !== thinkCard) {
+      slot.prepend(thinkCard);
+    }
+  }
+
+  function insertSlotInOrder(container, slot) {
+    // Keep rows above the final answer prose. On the first tool call no prose
+    // has text yet, so the slot simply lands after the thought status line.
+    var kids = Array.prototype.slice.call(container.children);
+    for (var i = kids.length - 1; i >= 0; i -= 1) {
+      var k = kids[i];
+      if (k === slot) continue;
+      var p = k.classList && k.classList.contains("prose") ? k : k.querySelector ? k.querySelector(".prose") : null;
+      if (p && (p.textContent || "").trim().length > 0) {
+        container.insertBefore(slot, k);
+        return;
+      }
+    }
+    container.appendChild(slot);
+  }
+
+  function ensureSlot(container) {
+    if (!container || !container.isConnected) return null;
+    var slot = state.mountSlot;
+    var created = false;
+    if (!slot || !slot.isConnected || slot.parentElement !== container) {
+      slot = container.querySelector(":scope > .forma-msg-slot") || container.querySelector(".forma-msg-slot");
+      if (!slot) {
+        slot = document.createElement("div");
+        slot.className = "forma-msg-slot";
+        // Append-only placement: new rows grow downward instead of pushing
+        // streaming text around.
+        insertSlotInOrder(container, slot);
+        created = true;
+      } else if (slot.parentElement !== container) {
+        insertSlotInOrder(container, slot);
+      }
+      state.mountSlot = slot;
+      state.mountContainer = container;
+      slot.dataset.mount = String(container.className || container.tagName || "").slice(0, 60);
+      attachSlotObserver(container);
+    }
+    ensureSlotChildrenOrder(slot);
+    if (created && state.toolRecords && state.toolRecords.size && !state.rerenderGuard) {
+      state.mountAt = Date.now();
+      state.rerenderGuard = true;
+      try {
+        state.toolRecords.forEach(function (r) {
+          if (!r.row || !r.row.isConnected) {
+            r.row = null;
+            renderInlineRecord(r);
+          }
+        });
+      } finally {
+        state.rerenderGuard = false;
+      }
+    }
+    return slot;
+  }
+
+  function attachSlotObserver(container) {
+    if (!container || state.slotContainer === container) return;
+    if (state.slotObs) {
+      try { state.slotObs.disconnect(); } catch {}
+      state.slotObs = null;
+    }
+    state.slotContainer = container;
+    if (typeof MutationObserver === "function") {
+      try {
+        var guard = false;
+        state.slotObs = new MutationObserver(function () {
+          if (guard) return;
+          guard = true;
+          queueMicrotask(function () {
+            guard = false;
+            if (state.slotContainer && state.slotContainer.isConnected) {
+              ensureSlot(state.slotContainer);
+            }
+          });
+        });
+        state.slotObs.observe(container, { childList: true });
+      } catch {}
+    }
+  }
+
+  function contentContainerFor(assistantEl) {
+    if (!assistantEl) return null;
+    // Direct-child heuristic first: the message is [h3, content column, action
+    // bar]. That column is stable, unlike .prose wrappers which stream in and
+    // out and used to make every tool call mount into a fresh container.
+    var kids = Array.prototype.slice.call(assistantEl.children);
+    for (var i = 0; i < kids.length; i += 1) {
+      var k = kids[i];
+      if (k.tagName === "H3") continue;
+      if (k.getAttribute("data-testid") === "message-actions") continue;
+      if (k.querySelector && k.querySelector('[data-testid="message-actions"]')) continue;
+      if (k.classList && k.classList.contains("forma-msg-slot")) continue;
+      return k;
+    }
+    return assistantEl;
+  }
+
+  function scrollGuard(node) {
+    // Adding a row must never yank a reader who scrolled up. Capture the chat
+    // scroller, then restore its offset (or pin to bottom if it was there).
+    var sc = null;
+    var p = node && node.parentElement;
+    while (p && p !== document.body) {
+      var cs = window.getComputedStyle(p);
+      if ((cs.overflowY === "auto" || cs.overflowY === "scroll") && p.scrollHeight > p.clientHeight + 4) {
+        sc = p;
+        break;
+      }
+      p = p.parentElement;
+    }
+    if (!sc) return function () {};
+    var top = sc.scrollTop;
+    var atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 48;
+    return function () {
+      if (atBottom) sc.scrollTop = sc.scrollHeight;
+      else sc.scrollTop = top;
+    };
   }
 
   function resolveAssistantMount() {
+    var now = Date.now();
+    if (state.mountSlot && state.mountSlot.isConnected && now - (state.mountAt || 0) < 220) {
+      return state.mountSlot;
+    }
+    var container = null;
     var streamEl = document.querySelector('[data-is-streaming="true"]');
-    var container = streamEl;
+    if (streamEl) {
+      if (streamEl.matches('[data-testid="assistant-message"], .font-claude-response, .font-claude-message')) {
+        container = streamEl;
+      } else {
+        container =
+          streamEl.querySelector('[data-testid="assistant-message"], .font-claude-response, .font-claude-message') ||
+          streamEl.closest('[data-testid="assistant-message"], .font-claude-response, .font-claude-message') ||
+          streamEl;
+      }
+    }
     if (!container) {
       var list = document.querySelectorAll('[data-testid="assistant-message"], .font-claude-response, .font-claude-message');
       if (list.length) container = list[list.length - 1];
     }
     if (!container) return null;
-    var slot = container.querySelector(":scope > .forma-msg-slot");
-    if (!slot) {
-      slot = document.createElement("div");
-      slot.className = "forma-msg-slot";
-      container.prepend(slot);
-    }
+    var mount = contentContainerFor(container);
+    var slot = ensureSlot(mount || container);
+    state.mountAt = now;
     return slot;
   }
 
@@ -3699,6 +7495,22 @@
     state.toolRecords.clear();
     state.activeGroup = null;
     state.thinkingState = null;
+    state.thinkingCard = null;
+    state.reflectState = null;
+    state.todos = [];
+    state.activeQuestion = null;
+    state.activePlan = null;
+    state.turnFilesState = null;
+    if (el.turnFilesBar) el.turnFilesBar.classList.remove("is-visible");
+    state.liveStreaming = false;
+    if (state.slotObs) {
+      try { state.slotObs.disconnect(); } catch {}
+      state.slotObs = null;
+    }
+    state.slotContainer = null;
+    state.mountSlot = null;
+    state.mountContainer = null;
+    state.mountAt = 0;
     document.querySelectorAll(".forma-msg-slot").forEach(function (n) { n.remove(); });
     if (el.stripStatus) {
       el.stripStatus.classList.remove("busy");
@@ -3707,113 +7519,151 @@
     if (el.stripStop) el.stripStop.style.display = "none";
   }
 
+  function renderReflectChip() {
+    // Cadence summaries are silent progress events. Never inject a chat chip:
+    // it reads as a pause and breaks the one-flow transcript.
+    var slot = state.mountSlot && state.mountSlot.isConnected ? state.mountSlot : null;
+    var stale = slot ? slot.querySelector(":scope > .forma-reflect-pill") : document.querySelector(".forma-reflect-pill");
+    if (stale) stale.remove();
+  }
+
+  function finalizeRunningTools(finalState) {
+    clearDraftTool();
+    var targetState = finalState || "done";
+    state.toolRecords.forEach(function (r) {
+      if (r.state === "running") {
+        r.state = targetState;
+        if (r.duration == null) r.duration = Math.max(0, Date.now() - (r.startedAt || Date.now()));
+        renderInlineRecord(r);
+      }
+    });
+    document.querySelectorAll(".forma-exec-row.running").forEach(function (rowEl) {
+      if (rowEl.classList.contains("is-draft")) {
+        rowEl.remove();
+        return;
+      }
+      rowEl.classList.remove("running");
+      if (!rowEl.classList.contains("error")) rowEl.classList.add(targetState);
+      rowEl.dataset.state = rowEl.classList.contains("error") ? "error" : targetState;
+      rowEl.querySelectorAll(".forma-live-dot").forEach(function (dot) { dot.remove(); });
+    });
+    document.querySelectorAll(".forma-exec-group.is-running").forEach(function (grp) {
+      grp.classList.remove("is-running");
+      updateGroupHeader(grp);
+    });
+    document.querySelectorAll(".forma-thinking-card.is-active").forEach(function (tc) {
+      tc.classList.remove("is-active");
+    });
+    if (state.slotContainer && state.slotContainer.isConnected) {
+      ensureSlot(state.slotContainer);
+    }
+    if (state.thinkingState && state.thinkingState.active) {
+      state.thinkingState.active = false;
+      state.thinkingState.endedAt = state.thinkingState.endedAt || Date.now();
+    }
+    renderThinkingCard();
+    if (state.liveTicker) {
+      var anyRunning = false;
+      state.toolRecords.forEach(function (r) { if (r.state === "running") anyRunning = true; });
+      if (!anyRunning && !(state.thinkingState && state.thinkingState.active)) {
+        clearInterval(state.liveTicker);
+        state.liveTicker = null;
+      }
+    }
+  }
+
   function updateStripLiveState() {
     var running = false;
     state.toolRecords.forEach(function (r) { if (r.state === "running") running = true; });
-    var busy = running || !!state.thinkingState;
+    var thinkActive = !!(state.thinkingState && state.thinkingState.active);
+    var busy = running || thinkActive;
     if (el.stripStatus) {
       el.stripStatus.classList.toggle("busy", busy);
+      var next = "";
       if (running) {
         var cur = Array.from(state.toolRecords.values()).filter(function (r) { return r.state === "running"; }).pop();
-        el.stripStatus.textContent = cur ? (TOOL_VERBS[cur.name]?.[0] || cur.name) + "…" : "Working…";
-      } else if (state.thinkingState) {
-        el.stripStatus.textContent = "Claude answering…";
+        next = cur ? toolShort(cur.name) + "…" : "Working…";
+      } else if (thinkActive) {
+        next = "Thinking…";
       } else {
-        el.stripStatus.textContent = (state.agent?.toolsCount || 24) + " tools ready";
+        next = (state.agent?.toolsCount || 27) + " tools ready";
       }
+      if (el.stripStatus.textContent !== next) el.stripStatus.textContent = next;
     }
-    if (el.stripStop) el.stripStop.style.display = busy ? "" : "none";
+    if (el.stripStop) {
+      var disp = busy ? "" : "none";
+      if (el.stripStop.style.display !== disp) el.stripStop.style.display = disp;
+    }
   }
 
   function summarizeGroup(rows) {
     var active = rows.find(function (r) { return r.dataset.state === "running"; });
     if (active) {
-      var nm = active.dataset.name;
-      var lbl = active.querySelector(".forma-row-label")?.textContent || "";
-      var verb = TOOL_VERBS[nm]?.[0] || "Working";
-      if (lbl && !lbl.startsWith(verb)) return verb + " · " + lbl;
-      return lbl || verb + "…";
+      return "Running " + rows.length + (rows.length === 1 ? " step" : " steps");
     }
-    if (rows.length === 1) return rows[0].querySelector(".forma-row-label")?.textContent || "Ran 1 step";
-    return "Ran " + rows.length + " steps";
+    if (rows.length === 1) {
+      var only = rows[0];
+      var onlyLbl = only.querySelector(".forma-row-label")?.textContent || "";
+      return toolShort(only.dataset.name) + (onlyLbl ? " · " + onlyLbl : "");
+    }
+    var files = 0, cmds = 0, other = 0;
+    rows.forEach(function (r) {
+      var nm = r.dataset.name || "";
+      if (["write_file", "Write", "write", "write_files", "edit_file", "Edit", "edit", "multi_edit", "MultiEdit"].includes(nm)) files += 1;
+      else if (["run_command", "Bash", "bash", "BashTool", "PowerShell"].includes(nm)) cmds += 1;
+      else other += 1;
+    });
+    var parts = [];
+    if (files) parts.push(files + (files === 1 ? " file" : " files"));
+    if (cmds) parts.push(cmds + (cmds === 1 ? " command" : " commands"));
+    if (other) parts.push(other + (other === 1 ? " step" : " steps"));
+    return parts.join(" · ");
   }
 
   function updateGroupHeader(group) {
-    if (!group || !group.isConnected) return;
-    var rows = Array.prototype.slice.call(group.querySelectorAll(".forma-exec-row"));
-    var activeRow = rows.find(function (r) { return r.dataset.state === "running"; });
-    group.classList.toggle("is-running", !!activeRow);
-    var titleEl = group.querySelector(".forma-exec-title");
-    if (titleEl) titleEl.textContent = summarizeGroup(rows);
-    var icoEl = group.querySelector(".forma-exec-ico");
-    var pick = activeRow || rows[rows.length - 1];
-    if (icoEl && pick) icoEl.innerHTML = svgTool(pick.dataset.name);
-    var badgeEl = group.querySelector(".forma-exec-live-badge");
-    if (badgeEl) {
-      if (activeRow) {
-        var st = Number(activeRow.dataset.startedAt) || Date.now();
-        badgeEl.textContent = ((Date.now() - st) / 1000).toFixed(1) + " s";
-      } else {
-        var totalMs = rows.reduce(function (sum, r) { return sum + (Number(r.dataset.durationMs) || 0); }, 0);
-        badgeEl.textContent = totalMs > 0 ? fmtDur(totalMs) : "";
-      }
-    }
+    // Rows are the whole transcript now; the group header is not rendered.
+    // Kept as a no-op so streaming paths never rewrite header text.
+    if (!group) return;
   }
 
   function updateRowTimings(rec) {
     if (!rec.row || !rec.row.isConnected) return;
     var metaEl = rec.row.querySelector(".forma-row-meta");
     if (metaEl) {
-      metaEl.textContent =
-        rec.state === "running"
-          ? ((Date.now() - rec.startedAt) / 1000).toFixed(1) + " s"
-          : rec.state === "error"
-            ? "! Failed"
-            : rec.duration != null
-              ? fmtDur(rec.duration)
-              : "✓";
+      var next = rec.state === "running"
+        ? ""
+        : rec.state === "error"
+          ? "failed"
+          : rec.duration != null
+            ? fmtDur(rec.duration)
+            : "";
+      if (metaEl.textContent !== next) metaEl.textContent = next;
     }
     if (rec.name === "run_command") {
       var stEl = rec.row.querySelector(".forma-shell-status");
       if (stEl) {
-        stEl.textContent =
+        var line =
           rec.state === "running"
-            ? "Running · " + ((Date.now() - rec.startedAt) / 1000).toFixed(1) + " s"
+            ? "Running"
             : rec.state === "error"
-              ? "! Failed" + (rec.message ? " · " + rec.message : "")
-              : "✓ Completed" + (rec.duration != null ? " · " + fmtDur(rec.duration) : "");
+              ? "Failed" + (rec.message ? " · " + rec.message : "")
+              : "Exit 0" + (rec.duration != null ? " · " + fmtDur(rec.duration) : "");
+        if (stEl.textContent !== line) stEl.textContent = line;
       }
     }
   }
 
-  function renderThinkingBanner() {
-    var runningAny = false;
-    state.toolRecords.forEach(function (r) { if (r.state === "running") runningAny = true; });
-    var existing = document.querySelector(".forma-inline-live");
-    if (!state.thinkingState || runningAny) {
-      if (existing) existing.hidden = true;
-      return;
-    }
-    var slot = resolveAssistantMount();
-    if (!slot) {
-      if (existing) existing.hidden = true;
-      return;
-    }
-    if (!existing || existing.parentElement !== slot) {
-      if (existing) existing.remove();
-      existing = document.createElement("div");
-      existing.className = "forma-inline-live";
-      existing.innerHTML = '<span class="forma-inline-live-text">Thinking</span><span class="forma-inline-live-detail"></span>';
-      slot.appendChild(existing);
-    }
-    existing.hidden = false;
-    var det = existing.querySelector(".forma-inline-live-detail");
-    if (det) det.textContent = ((Date.now() - state.thinkingState.startedAt) / 1000).toFixed(1) + " s";
+  function renderThinkingCard() {
+    // The native app renders its own thought row. Ours duplicated it, and its
+    // per-delta textContent rewrites were a major source of jank.
+    if (state.thinkingCard && !state.thinkingCard.isConnected) state.thinkingCard = null;
+    var stale = document.querySelector(".forma-thinking-card");
+    if (stale) stale.remove();
   }
+  var renderThinkingBanner = renderThinkingCard;
 
   function clearDraftTool() {
-    var d = document.querySelector(".forma-exec-row.is-draft");
-    if (d) d.remove();
+    document.querySelectorAll(".forma-exec-row.is-draft").forEach(function (d) { d.remove(); });
     if (state.activeGroup) updateGroupHeader(state.activeGroup);
   }
 
@@ -3825,57 +7675,56 @@
       g.className = "forma-exec-group is-open";
       g.innerHTML =
         '<button type="button" class="forma-exec-head"><span class="forma-exec-ico">' + svgTool(draft.name) +
-        '</span><span class="forma-exec-title">Working…</span><span class="forma-exec-live-badge"></span>' +
+        '</span><span class="forma-exec-title">Preparing…</span><span class="forma-exec-live-badge"></span>' +
         '<span class="forma-exec-chev">▾</span></button><div class="forma-exec-body"><div class="forma-exec-list"></div></div>';
       g.querySelector(".forma-exec-head").addEventListener("click", function () { g.classList.toggle("is-open"); });
-      var liveBanner = slot.querySelector(".forma-inline-live");
-      if (liveBanner) slot.insertBefore(g, liveBanner);
-      else slot.appendChild(g);
+      slot.appendChild(g);
+      if (slot.parentElement) slot.parentElement.classList.add("forma-tool-step");
+      ensureSlotChildrenOrder(slot);
       state.activeGroup = g;
     }
     var list = state.activeGroup.querySelector(".forma-exec-list");
     var rowEl = list.querySelector(".forma-exec-row.is-draft");
     if (!rowEl) {
+      var restoreScroll = scrollGuard(slot);
       rowEl = document.createElement("div");
       rowEl.className = "forma-exec-row is-draft running";
       rowEl.dataset.state = "running";
       rowEl.dataset.startedAt = String(Date.now());
       rowEl.innerHTML =
         '<button type="button" class="forma-row-btn"><span class="forma-row-ico"></span>' +
-        '<span class="forma-row-label"></span><span class="forma-row-meta"></span></button>' +
-        '<pre class="forma-live-code" hidden></pre>';
+        '<span class="forma-row-tool"></span><span class="forma-row-label"></span><span class="forma-row-meta"></span></button>' +
+        '<div class="forma-live-box" hidden>' +
+        '<div class="forma-live-head"><span class="forma-live-dot"></span><span class="forma-live-title"></span><span class="forma-live-stats"></span></div>' +
+        '<pre class="forma-live-code"></pre></div>';
       list.appendChild(rowEl);
+      restoreScroll();
     }
     rowEl.dataset.name = draft.name || "tool";
     rowEl.dataset.kind = toolKind(draft.name || "tool");
     var icoEl = rowEl.querySelector(".forma-row-ico");
-    if (icoEl) icoEl.innerHTML = svgTool(draft.name || "tool");
-
-    var verb = (TOOL_VERBS[draft.name] && TOOL_VERBS[draft.name][0]) || "Running " + (draft.name || "tool");
-    var tgt = String(draft.target || "").trim();
-    if (tgt.length > 56) tgt = tgt.slice(0, 56) + "…";
-    var lblEl = rowEl.querySelector(".forma-row-label");
-    if (lblEl) {
-      lblEl.innerHTML = '<span class="forma-live-dot"></span>';
-      lblEl.appendChild(document.createTextNode(tgt ? verb + " · " + tgt : verb + "…"));
+    if (icoEl && icoEl.dataset.mode !== "spin") {
+      icoEl.dataset.mode = "spin";
+      icoEl.innerHTML = rowIconHtml("running", draft.name || "tool");
     }
+    var toolEl = rowEl.querySelector(".forma-row-tool");
+    var shortName = toolShort(draft.name || "tool");
+    if (toolEl && toolEl.textContent !== shortName) toolEl.textContent = shortName;
+
+    var tgt = String(draft.target || "").replace(/\s+/g, " ").trim();
+    if (tgt.length > 92) tgt = tgt.slice(0, 92) + "…";
+    var lblEl = rowEl.querySelector(".forma-row-label");
+    var nextLbl = tgt || "…";
+    if (lblEl && lblEl.textContent !== nextLbl) lblEl.textContent = nextLbl;
 
     var metaEl = rowEl.querySelector(".forma-row-meta");
-    if (metaEl) {
-      if (draft.linesCount > 0) metaEl.textContent = draft.linesCount + " ln · " + Math.max(1, Math.round(draft.charsCount / 100) / 10) + " KB";
-      else metaEl.textContent = ((Date.now() - (Number(rowEl.dataset.startedAt) || Date.now())) / 1000).toFixed(1) + " s";
-    }
+    var nextMeta = draft.linesCount > 0 ? draft.linesCount + " ln" : "";
+    if (metaEl && metaEl.textContent !== nextMeta) metaEl.textContent = nextMeta;
 
-    var pre = rowEl.querySelector(".forma-live-code");
-    if (pre) {
-      if (draft.codePreview) {
-        pre.hidden = false;
-        pre.textContent = draft.codePreview;
-        pre.scrollTop = pre.scrollHeight;
-      } else {
-        pre.hidden = true;
-      }
-    }
+    var box = rowEl.querySelector(".forma-live-box");
+    // The draft row is a single line. Never auto-open a preview: an appearing
+    // and disappearing panel was the biggest source of layout jumps.
+    if (box) box.hidden = true;
     updateGroupHeader(state.activeGroup);
   }
 
@@ -3889,24 +7738,30 @@
         '<button type="button" class="forma-exec-head"><span class="forma-exec-ico">' + svgTool(rec.name) +
         '</span><span class="forma-exec-title">Working…</span><span class="forma-exec-live-badge"></span>' +
         '<span class="forma-exec-chev">▾</span></button><div class="forma-exec-body"><div class="forma-exec-list"></div></div>';
-      g.querySelector(".forma-exec-head").addEventListener("click", function () { g.classList.toggle("is-open"); });
-      var liveBanner = slot.querySelector(".forma-inline-live");
-      if (liveBanner) slot.insertBefore(g, liveBanner);
-      else slot.appendChild(g);
+      g.querySelector(".forma-exec-head").addEventListener("click", function () { g.classList.toggle("is-open"); updateGroupHeader(g); });
+      slot.appendChild(g);
+      if (slot.parentElement) slot.parentElement.classList.add("forma-tool-step");
+      ensureSlotChildrenOrder(slot);
       state.activeGroup = g;
     }
     var list = state.activeGroup.querySelector(".forma-exec-list");
-    var isCmd = rec.name === "run_command";
+    // Swap the draft line for the real row in the same frame: removing it
+    // earlier made the transcript jump up and back down by one row.
+    var draftEl = list.querySelector(".forma-exec-row.is-draft");
+    if (draftEl) draftEl.remove();
+    var isCmd = ["run_command", "Bash", "bash", "BashTool", "PowerShell"].includes(rec.name);
+    var isCodeTool = ["write_file", "Write", "write", "write_files", "edit_file", "Edit", "edit", "multi_edit", "MultiEdit", "create_skill"].includes(rec.name);
     if (!rec.row || !rec.row.isConnected) {
+      var restoreScroll = scrollGuard(slot);
       var rowEl = document.createElement("div");
-      rowEl.className = "forma-exec-row" + (isCmd ? " is-cmd" : "");
+      rowEl.className = "forma-exec-row" + (isCmd ? " is-cmd" : "") + (isCodeTool ? " is-code" : "");
       rowEl.dataset.name = rec.name;
       rowEl.dataset.kind = toolKind(rec.name);
       rowEl.dataset.startedAt = String(rec.startedAt || Date.now());
       rowEl.innerHTML =
-        '<button type="button" class="forma-row-btn"><span class="forma-row-ico">' + svgTool(rec.name) +
-        '</span><span class="forma-row-label"></span><span class="forma-diff-badges" hidden></span>' +
-        '<span class="forma-row-meta"></span>' + (isCmd ? '<span class="forma-row-chev">▾</span>' : "") + "</button>";
+        '<button type="button" class="forma-row-btn"><span class="forma-row-ico">' + rowIconHtml(rec.state, rec.name) +
+        '</span><span class="forma-row-tool"></span><span class="forma-row-label"></span><span class="forma-diff-badges" hidden></span>' +
+        '<span class="forma-row-meta"></span>' + (isCmd || isCodeTool ? '<span class="forma-row-chev">▾</span>' : "") + "</button>";
       if (isCmd) {
         var box = document.createElement("div");
         box.className = "forma-shell-card";
@@ -3921,17 +7776,48 @@
         });
         rowEl.appendChild(box);
         rowEl.querySelector(".forma-row-btn").addEventListener("click", function () { rowEl.classList.toggle("is-expanded"); });
+      } else if (isCodeTool) {
+        var cbox = document.createElement("div");
+        cbox.className = "forma-code-card";
+        cbox.innerHTML =
+          '<div class="forma-shell-head"><span class="forma-code-fname"></span><span class="forma-shell-kind"></span>' +
+          '<button type="button" class="forma-shell-copy">Copy</button></div>' +
+          '<pre class="forma-code-pre"></pre>';
+        cbox.querySelector(".forma-shell-copy").addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          var codeTxt = rec.args?.codePreview || "";
+          if (codeTxt) {
+            try { navigator.clipboard.writeText(codeTxt); ev.target.textContent = "Copied"; setTimeout(function () { ev.target.textContent = "Copy"; }, 1400); } catch {}
+          }
+        });
+        rowEl.appendChild(cbox);
+        rowEl.querySelector(".forma-row-btn").addEventListener("click", function () { rowEl.classList.toggle("is-expanded"); });
       }
       rec.row = rowEl;
       list.appendChild(rowEl);
+      restoreScroll();
     }
 
     rec.row.dataset.state = rec.state;
     if (rec.duration != null) rec.row.dataset.durationMs = String(rec.duration);
     rec.row.classList.remove("running", "done", "error");
     rec.row.classList.add(rec.state);
+    var icoEl = rec.row.querySelector(".forma-row-ico");
+    if (icoEl) {
+      var wantMode = rec.state === "running" ? "spin" : rec.state === "error" ? "err" : "ico";
+      if (icoEl.dataset.mode !== wantMode) {
+        icoEl.dataset.mode = wantMode;
+        icoEl.innerHTML = rowIconHtml(rec.state, rec.name);
+      }
+    }
+    var toolEl = rec.row.querySelector(".forma-row-tool");
+    var shortRec = toolShort(rec.name);
+    if (toolEl && toolEl.textContent !== shortRec) toolEl.textContent = shortRec;
     var lblEl = rec.row.querySelector(".forma-row-label");
-    if (lblEl) lblEl.textContent = formatRowLabel(rec);
+    if (lblEl) {
+      var nextLbl = formatRowLabel(rec);
+      if (lblEl.textContent !== nextLbl) lblEl.textContent = nextLbl;
+    }
     var diffEl = rec.row.querySelector(".forma-diff-badges");
     var df = rec.diff;
     if (diffEl) {
@@ -3948,10 +7834,20 @@
       var cmdSpan = rec.row.querySelector(".forma-shell-cmd-text");
       if (cmdSpan) cmdSpan.textContent = rec.args?.command || "(command)";
       var outEl = rec.row.querySelector(".forma-shell-out");
-      if (outEl && rec.output) {
-        outEl.hidden = false;
+      if (outEl && rec.output && outEl.textContent !== rec.output) {
         outEl.textContent = rec.output;
-        outEl.scrollTop = outEl.scrollHeight;
+      }
+    } else if (isCodeTool) {
+      var cpre = rec.row.querySelector(".forma-code-pre");
+      var cf = rec.row.querySelector(".forma-code-fname");
+      var ck = rec.row.querySelector(".forma-shell-kind");
+      var previewText = rec.args?.codePreview || "";
+      if (cf) cf.textContent = rec.args?.path || rec.args?.name || (rec.args?.filesCount ? rec.args.filesCount + " files" : rec.name);
+      if (ck && previewText) ck.textContent = previewText.split("\n").length + " lines";
+      if (cpre && previewText) {
+        cpre.textContent = previewText;
+      } else if (!previewText) {
+        rec.row.classList.remove("is-expanded");
       }
     }
     updateRowTimings(rec);
@@ -3959,26 +7855,11 @@
   }
 
   function ensureInlineTicker() {
-    var runningAny = false;
-    state.toolRecords.forEach(function (r) { if (r.state === "running") runningAny = true; });
-    if ((runningAny || state.thinkingState) && !state.liveTicker) {
-      state.liveTicker = setInterval(function () {
-        var active = !!state.thinkingState;
-        state.toolRecords.forEach(function (r) {
-          if (r.state === "running") {
-            active = true;
-            updateRowTimings(r);
-          }
-          if (r.row && !r.row.isConnected) renderInlineRecord(r);
-        });
-        if (state.activeGroup) updateGroupHeader(state.activeGroup);
-        renderThinkingBanner();
-        updateStripLiveState();
-        if (!active) {
-          clearInterval(state.liveTicker);
-          state.liveTicker = null;
-        }
-      }, 100);
+    // Timings are written on state transitions only. A per-frame ticker here
+    // rewrote labels 10x/second and made the whole transcript jitter.
+    if (state.liveTicker) {
+      clearInterval(state.liveTicker);
+      state.liveTicker = null;
     }
   }
 
@@ -3986,7 +7867,7 @@
     var a = state.agent;
     if (!a) return;
     if (el.modeTabs) {
-      var idx = a.mode === "read" ? 0 : a.mode === "confirm" ? 1 : 2;
+      var idx = a.mode === "plan" ? 0 : a.mode === "read" ? 1 : a.mode === "confirm" ? 2 : 3;
       el.modeTabs.style.setProperty("--mode-index", String(idx));
       Array.prototype.forEach.call(el.modeTabs.querySelectorAll("button"), function (b) {
         b.classList.toggle("active", b.dataset.mode === a.mode);
@@ -4003,6 +7884,16 @@
       var tLbl = el.stripTools.querySelector("span");
       if (tLbl) tLbl.textContent = a.enabled ? (a.toolsCount || 24) + " tools" : "Tools (Off)";
     }
+    if (el.stripModel) {
+      var mCur = a.model || "";
+      var mDef = MODEL_CATALOG[0];
+      MODEL_CATALOG.forEach(function (m) { if (m.id === mCur) mDef = m; });
+      el.stripModel.textContent = mDef.label;
+      el.stripModel.classList.toggle("fr-off", !mCur);
+      el.stripModel.title = mCur
+        ? "Model routing: " + mDef.label + " (" + mCur + ") — click to cycle"
+        : "Model routing: client default — click to force a model";
+    }
     updateStripLiveState();
 
     var v = el.views && el.views.code;
@@ -4017,7 +7908,34 @@
         b.classList.toggle("fr-on", b.dataset.mode === a.mode);
       });
     }
+    if (el.codeModels) {
+      Array.prototype.forEach.call(el.codeModels.querySelectorAll(".fr-mode-btn"), function (b) {
+        b.classList.toggle("fr-on", (b.dataset.model || "") === (a.model || ""));
+      });
+    }
+    if (el.codeSurface) el.codeSurface.checked = a.codeSurface !== false;
+    if (el.limitsUnlock) el.limitsUnlock.checked = a.limitsUnlock !== false;
     if (el.codeWorkspace) el.codeWorkspace.textContent = a.workspace || "";
+    if (el.codeSummaryCadence && document.activeElement !== el.codeSummaryCadence) {
+      var cVal = String(a.summaryEveryN || 5);
+      if (!Array.prototype.some.call(el.codeSummaryCadence.options, function (o) { return o.value === cVal; })) {
+        var dynOpt = document.createElement("option");
+        dynOpt.value = cVal;
+        dynOpt.textContent = cVal + (cVal === "1" ? " command" : " commands");
+        el.codeSummaryCadence.appendChild(dynOpt);
+      }
+      el.codeSummaryCadence.value = cVal;
+    }
+    if (Array.isArray(a.recentSummaries)) {
+      a.recentSummaries.forEach(function (s) {
+        if (s && s.id && !state.recentSummaries.some(function (x) { return x.id === s.id; })) {
+          state.recentSummaries.push(s);
+          state.seenSummaryIds.add(s.id);
+        }
+      });
+      if (state.recentSummaries.length > 20) state.recentSummaries = state.recentSummaries.slice(-20);
+    }
+    renderSummaryHistory();
     var pa = v.querySelector("#fr-code-prompt");
     if (pa && document.activeElement !== pa) pa.value = a.prompt || "";
     var ea = v.querySelector("#fr-code-effective-prompt");
@@ -4033,6 +7951,29 @@
       } else {
         skills.forEach(function (s) {
           var isAct = a.activeSkill === s.id;
+          var editBtn = h("button", "fr-mini", "View/Edit");
+          editBtn.type = "button";
+          editBtn.addEventListener("click", async function () {
+            try {
+              var full = await ipc.invoke(CH.agentSkillRead, s.id);
+              if (el.skillForm && full) {
+                state.editingSkillId = full.id || s.id;
+                el.skillForm.titleEl.textContent = "Edit Skill: " + (full.name || s.name);
+                el.skillForm.cancelBtn.style.display = "";
+                el.skillForm.saveBtn.textContent = "Update Skill";
+                el.skillForm.nameIn.value = full.name || s.name || "";
+                el.skillForm.descIn.value = full.description || s.description || "";
+                var rawMd = String(full.content || "");
+                var stripped = rawMd.match(/^---\s*\r?\n[\s\S]*?\r?\n---\s*\r?\n([\s\S]*)$/);
+                el.skillForm.bodyIn.value = stripped ? stripped[1].trim() : rawMd.trim();
+                el.skillForm.actCheck.checked = !!(full.active || isAct);
+                el.skillForm.card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                el.skillForm.bodyIn.focus();
+              }
+            } catch (err) {
+              toast(err?.message || "Failed to load skill");
+            }
+          });
           var actBtn = h("button", "fr-mini", isAct ? "Deactivate" : "Activate");
           actBtn.type = "button";
           actBtn.addEventListener("click", async function () {
@@ -4045,7 +7986,7 @@
             state.agent = await ipc.invoke(CH.agentSkillRemove, s.id);
             syncCodeUi();
           });
-          el.codeIntegrations.appendChild(row("Skill: " + s.name, s.description || "", [actBtn, rmBtn]));
+          el.codeIntegrations.appendChild(row("Skill: " + s.name, s.description || "", [editBtn, actBtn, rmBtn]));
         });
         mcps.forEach(function (m) {
           var rmBtn = h("button", "fr-mini", "Remove");
@@ -4062,6 +8003,80 @@
     }
   }
 
+  function buildSummaryCardEl(summary, opts) {
+    var options = opts || {};
+    var card = h("div", "forma-batch-summary" + (summary.failCount > 0 ? " has-fail" : ""));
+    var head = h("div", "forma-batch-summary-head");
+    head.appendChild(h("span", "forma-batch-summary-badge", "Every " + (summary.cadence || 3)));
+    head.appendChild(h("span", "forma-batch-summary-title", summary.headline || "Batch complete"));
+    if (summary.at) {
+      var ts = "";
+      try { ts = new Date(summary.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); } catch {}
+      if (ts) head.appendChild(h("span", "forma-batch-summary-time", ts));
+    }
+    if (options.onClose) {
+      var closeBtn = h("button", "forma-batch-summary-close", "×");
+      closeBtn.type = "button";
+      closeBtn.title = "Dismiss";
+      closeBtn.addEventListener("click", options.onClose);
+      head.appendChild(closeBtn);
+    }
+    card.appendChild(head);
+    if (summary.summaryText) {
+      card.appendChild(h("div", "forma-batch-summary-text", summary.summaryText));
+    }
+    if (Array.isArray(summary.items) && summary.items.length) {
+      var itemsBox = h("div", "forma-batch-summary-items");
+      summary.items.slice(0, 5).forEach(function (it) {
+        var exitPart = it.exitCode !== null && it.exitCode !== undefined ? " · exit " + it.exitCode : "";
+        var line = (it.ok ? "✓ " : "✗ ") + it.name +
+          (it.commandOrTarget ? " · " + it.commandOrTarget : "") +
+          (it.how ? " [" + it.how + "]" : "") +
+          " · " + (it.durationMs || 0) + "ms" + exitPart;
+        var rowEl = h("div", "forma-batch-summary-item" + (it.ok ? "" : " is-fail"), line);
+        rowEl.title = line + (it.outcome ? " -> " + it.outcome : "");
+        itemsBox.appendChild(rowEl);
+      });
+      card.appendChild(itemsBox);
+    }
+    return card;
+  }
+
+  function renderSummaryHistory() {
+    if (!el.codeSummaryHistory) return;
+    el.codeSummaryHistory.textContent = "";
+    var list = state.recentSummaries || [];
+    if (!list.length) {
+      el.codeSummaryHistory.appendChild(h("div", "fr-empty", "No command summaries logged yet. Summaries appear here and in logs/tool-summary.log every 1–5 commands."));
+      return;
+    }
+    list.slice(-8).reverse().forEach(function (s) {
+      el.codeSummaryHistory.appendChild(buildSummaryCardEl(s));
+    });
+  }
+
+  function hideSummaryToast() {
+    if (state.summaryToastTimer) {
+      clearTimeout(state.summaryToastTimer);
+      state.summaryToastTimer = null;
+    }
+    if (el.summaryToast) {
+      el.summaryToast.classList.remove("fr-on");
+      el.summaryToast.textContent = "";
+    }
+  }
+
+  function showBatchSummary(summary) {
+    if (!summary || !summary.id) return;
+    if (state.seenSummaryIds.has(summary.id)) return;
+    state.seenSummaryIds.add(summary.id);
+    if (!state.recentSummaries.some(function (x) { return x.id === summary.id; })) {
+      state.recentSummaries.push(summary);
+      if (state.recentSummaries.length > 20) state.recentSummaries = state.recentSummaries.slice(-20);
+    }
+    renderSummaryHistory();
+  }
+
   async function refreshAgent() {
     try {
       state.agent = await ipc.invoke(CH.agentState);
@@ -4076,9 +8091,30 @@
       syncCodeUi();
       return;
     }
+    if (msg.kind === "summary" && msg.summary) {
+      showBatchSummary(msg.summary);
+      return;
+    }
     if (msg.kind === "open-ui") {
       state.tab = ["reset", "code", "accounts", "archive", "settings"].includes(msg.target) ? msg.target : "code";
       openPanel();
+      return;
+    }
+    if (msg.kind === "turn-files") {
+      state.turnFilesState = { files: msg.files || [], totals: msg.totals || { added: 0, removed: 0, count: 0 } };
+      renderTurnFilesBar();
+      return;
+    }
+    if (msg.kind === "todos") {
+      renderTodosCard(msg.todos || []);
+      return;
+    }
+    if (msg.kind === "question-asked" && msg.card) {
+      renderQuestionCard(msg.card);
+      return;
+    }
+    if (msg.kind === "plan-proposed" && msg.proposal) {
+      renderPlanCard(msg.proposal);
       return;
     }
     if (msg.kind === "activity" && msg.event) {
@@ -4138,16 +8174,1184 @@
     window.addEventListener(
       "keydown",
       function (e) {
+        if (e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "o" || e.key === "O")) {
+          e.preventDefault();
+          document.body.classList.toggle("forma-transcript");
+          toast(document.body.classList.contains("forma-transcript") ? "Transcript: full detail" : "Transcript: compact");
+          return;
+        }
+        if (e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "t" || e.key === "T")) {
+          e.preventDefault();
+          document.body.classList.toggle("forma-hide-todos");
+          toast(document.body.classList.contains("forma-hide-todos") ? "Task list hidden" : "Task list shown");
+          return;
+        }
+        if (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === "Tab") {
+          var tag = (e.target && e.target.tagName) || "";
+          if (/INPUT|TEXTAREA/.test(tag) || (e.target && e.target.isContentEditable)) {
+            e.preventDefault();
+            var order = ["plan", "read", "confirm", "full"];
+            var cur = (state.agent && state.agent.mode) || "full";
+            var nextMode = order[(order.indexOf(cur) + 1) % order.length];
+            ipc.invoke(CH.agentSetConfig, { mode: nextMode }).then(function (a) {
+              state.agent = a;
+              syncCodeUi();
+              toast("Mode: " + nextMode);
+            });
+            return;
+          }
+        }
         if (e.ctrlKey && e.altKey && (e.key === "r" || e.key === "R")) {
           e.preventDefault();
           if (el.backdrop.classList.contains("fr-open")) closePanel();
           else openPanel();
-        } else if (e.key === "Escape" && el.backdrop.classList.contains("fr-open")) {
-          closePanel();
+        } else if (e.ctrlKey && e.altKey && (e.key === "g" || e.key === "G")) {
+          e.preventDefault();
+          if (el.graphOverlay && el.graphOverlay.classList.contains("fr-open")) closeGraphView();
+          else openGraphView();
+        } else if (e.key === "Escape") {
+          if (el.diffModal && el.diffModal.classList.contains("is-open")) {
+            el.diffModal.classList.remove("is-open");
+          } else if (state.slashOpen && el.slashMenu) {
+            state.slashOpen = false;
+            el.slashMenu.classList.remove("is-open");
+          } else if (el.graphOverlay && el.graphOverlay.classList.contains("fr-open")) {
+            closeGraphView();
+          } else if (el.backdrop.classList.contains("fr-open")) {
+            closePanel();
+          } else if (el.stripStop && el.stripStop.style.display !== "none") {
+            el.stripStop.click();
+          }
         }
       },
       true,
     );
+  }
+
+  // --------------------------------------------------------- OptiGehirn Graph
+
+  var graphCtrl = {
+    open: false,
+    mode: "2d",
+    query: "",
+    typeFilter: "all",
+    sourceFilter: null,
+    selectedId: null,
+    hoveredId: null,
+    raf: null,
+    nodes: [],
+    edges: [],
+    nodeMap: new Map(),
+    degMap: new Map(),
+    cam: { x: 0, y: 0, zoom: 1, yaw: 0.45, pitch: 0.22, dist: 560 },
+    drag: { active: false, kind: "", node: null, sx: 0, sy: 0, cx: 0, cy: 0, yaw: 0, pitch: 0, moved: false },
+    t: 0,
+  };
+
+  function syncBrainBadges(snap) {
+    if (snap) state.brain = snap;
+    var unread = Number(state.brain && state.brain.unreadCount) || 0;
+    var badgeText = unread > 99 ? "99+" : (unread > 0 ? String(unread) : "");
+    [document.getElementById("fr-sidebar-graph-btn")].forEach(function (btn) {
+      if (!btn) return;
+      btn.classList.toggle("has-unread", unread > 0);
+      var b = btn.querySelector(".fr-graph-badge");
+      if (b) b.textContent = badgeText;
+    });
+  }
+
+  async function refreshBrainState() {
+    try {
+      var snap = await ipc.invoke(CH.brainState);
+      syncBrainBadges(snap);
+      if (graphCtrl.open) ingestBrainData(snap);
+    } catch {}
+  }
+
+  function ingestBrainData(snap) {
+    if (!snap) return;
+    state.brain = snap;
+    var oldById = new Map();
+    graphCtrl.nodes.forEach(function (n) { oldById.set(n.id, n); });
+    var deg = new Map();
+    var rawEdges = Array.isArray(snap.edges) ? snap.edges : [];
+    rawEdges.forEach(function (e) {
+      deg.set(e.source, (deg.get(e.source) || 0) + 1);
+      deg.set(e.target, (deg.get(e.target) || 0) + 1);
+    });
+    graphCtrl.degMap = deg;
+    var rawNodes = Array.isArray(snap.nodes) ? snap.nodes : [];
+    var typeSeeds = { concept: 0, file: 1, command: 2, chat: 3, insight: 4, bug: 5, account: 6 };
+    graphCtrl.nodes = rawNodes.map(function (n, idx) {
+      var prev = oldById.get(n.id);
+      var ang = ((typeSeeds[n.type] || 0) / 7) * Math.PI * 2 + (idx % 17) * 0.37;
+      var rad = 70 + (idx % 9) * 26;
+      var theta = idx * 2.39996;
+      var phi = Math.acos(1 - 2 * ((idx + 0.5) / Math.max(1, rawNodes.length)));
+      var r3 = 185;
+      return {
+        id: n.id,
+        label: n.label || n.id,
+        type: n.type || "concept",
+        description: n.description || "",
+        tags: Array.isArray(n.tags) ? n.tags : [],
+        meta: n.meta && typeof n.meta === "object" ? n.meta : null,
+        weight: Number(n.weight) || 1,
+        createdAt: n.createdAt || "",
+        updatedAt: n.updatedAt || "",
+        deg: deg.get(n.id) || 0,
+        x: prev ? prev.x : Math.cos(ang) * rad,
+        y: prev ? prev.y : Math.sin(ang) * rad,
+        vx: prev ? prev.vx : 0,
+        vy: prev ? prev.vy : 0,
+        x3: prev ? prev.x3 : r3 * Math.sin(phi) * Math.cos(theta),
+        y3: prev ? prev.y3 : r3 * Math.sin(phi) * Math.sin(theta),
+        z3: prev ? prev.z3 : r3 * Math.cos(phi),
+        vx3: prev ? prev.vx3 : 0,
+        vy3: prev ? prev.vy3 : 0,
+        vz3: prev ? prev.vz3 : 0,
+        sx: 0,
+        sy: 0,
+        sr: 5,
+        depth: 0,
+      };
+    });
+    graphCtrl.nodeMap = new Map();
+    graphCtrl.nodes.forEach(function (n) { graphCtrl.nodeMap.set(n.id, n); });
+    graphCtrl.edges = rawEdges.filter(function (e) {
+      return graphCtrl.nodeMap.has(e.source) && graphCtrl.nodeMap.has(e.target);
+    });
+    if (el.graphStats) {
+      el.graphStats.textContent = graphCtrl.nodes.length + " nodes · " + graphCtrl.edges.length + " edges";
+    }
+    if (el.graphEmpty) {
+      el.graphEmpty.classList.toggle("fr-on", graphCtrl.nodes.length === 0);
+    }
+    if (graphCtrl.selectedId && !graphCtrl.nodeMap.has(graphCtrl.selectedId)) {
+      graphCtrl.selectedId = null;
+    }
+    renderGraphOutline();
+    renderBrainSources();
+    renderGraphInspector();
+  }
+
+  function renderGraphOutline() {
+    var listEl = el.graphOutlineList;
+    if (!listEl) return;
+    listEl.textContent = "";
+    var filtered = graphCtrl.nodes.filter(nodeMatchesFilter);
+    filtered.sort(function (a, b) {
+      var sd = (b.deg || 0) - (a.deg || 0);
+      if (sd !== 0) return sd;
+      return String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""));
+    });
+    if (el.graphOutlineCount) {
+      el.graphOutlineCount.textContent = "Nodes (" + filtered.length + ")";
+    }
+    if (!filtered.length) {
+      listEl.appendChild(h("div", "fr-empty", "No matching nodes."));
+      return;
+    }
+    filtered.forEach(function (nd) {
+      var item = h("button", "fr-g-outline-item" + (nd.id === graphCtrl.selectedId ? " fr-on" : ""));
+      item.type = "button";
+      item.appendChild(h("span", "fr-g-outline-type", nd.type));
+      item.appendChild(h("span", "fr-g-outline-lbl", nd.label));
+      item.addEventListener("click", function () {
+        graphCtrl.selectedId = nd.id;
+        renderGraphOutline();
+        renderGraphInspector();
+      });
+      listEl.appendChild(item);
+    });
+  }
+
+  function nodeMatchesFilter(n) {
+    if (graphCtrl.typeFilter !== "all" && n.type !== graphCtrl.typeFilter) return false;
+    if (graphCtrl.sourceFilter && (!n.meta || n.meta.sourceId !== graphCtrl.sourceFilter)) return false;
+    var q = graphCtrl.query.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      n.label.toLowerCase().includes(q) ||
+      n.type.toLowerCase().includes(q) ||
+      n.description.toLowerCase().includes(q) ||
+      n.tags.some(function (t) { return String(t).toLowerCase().includes(q); })
+    );
+  }
+
+  function brainSources() {
+    return state.brain && Array.isArray(state.brain.sources) ? state.brain.sources : [];
+  }
+
+  function renderBrainSources() {
+    var wrap = el.graphSources;
+    if (!wrap) return;
+    wrap.textContent = "";
+    var sources = brainSources();
+    var head = h("div", "fr-g-src-head");
+    head.appendChild(h("span", null, "Folders (" + sources.length + ")"));
+    var add = h("button", "fr-g-src-add", "+");
+    add.type = "button";
+    add.title = "Add a folder (Obsidian vault, notes, docs)";
+    add.addEventListener("click", addBrainFolder);
+    head.appendChild(add);
+    wrap.appendChild(head);
+    if (!sources.length) {
+      wrap.appendChild(h("div", "fr-g-src-empty", "Add an Obsidian vault or any folder. Its notes are indexed and searchable by Claude."));
+      return;
+    }
+    sources.forEach(function (src) {
+      var row = h("div", "fr-g-src" + (graphCtrl.sourceFilter === src.id ? " fr-on" : ""));
+      var main = h("button", "fr-g-src-main");
+      main.type = "button";
+      main.title = src.path + (src.error ? "\nError: " + src.error : "");
+      main.appendChild(h("span", "fr-g-src-name", src.label || src.path));
+      main.appendChild(h("span", "fr-g-src-count", String(src.nodeCount || 0)));
+      main.addEventListener("click", function () {
+        graphCtrl.sourceFilter = graphCtrl.sourceFilter === src.id ? null : src.id;
+        renderGraphOutline();
+        renderBrainSources();
+      });
+      row.appendChild(main);
+      var rescan = h("button", "fr-g-src-act", "↻");
+      rescan.type = "button";
+      rescan.title = "Rescan this folder";
+      rescan.addEventListener("click", async function () {
+        rescan.textContent = "…";
+        try {
+          var snap = await ipc.invoke(CH.brainSourcesRescan, src.id);
+          if (snap) { syncBrainBadges(snap); ingestBrainData(snap); }
+          toast("Rescanned " + (src.label || "folder"));
+        } catch (err) {
+          toast(err?.message || "Rescan failed");
+        }
+      });
+      row.appendChild(rescan);
+      var del = h("button", "fr-g-src-act", "×");
+      del.type = "button";
+      del.title = "Remove this folder from the brain";
+      del.addEventListener("click", async function () {
+        if (del.getAttribute("data-confirm") !== "1") {
+          del.setAttribute("data-confirm", "1");
+          del.textContent = "?";
+          setTimeout(function () {
+            del.removeAttribute("data-confirm");
+            del.textContent = "×";
+          }, 2600);
+          return;
+        }
+        try {
+          var snap = await ipc.invoke(CH.brainSourcesRemove, src.id);
+          if (graphCtrl.sourceFilter === src.id) graphCtrl.sourceFilter = null;
+          if (snap) { syncBrainBadges(snap); ingestBrainData(snap); }
+          toast("Folder removed");
+        } catch (err) {
+          toast(err?.message || "Remove failed");
+        }
+      });
+      row.appendChild(del);
+      wrap.appendChild(row);
+    });
+  }
+
+  async function addBrainFolder() {
+    try {
+      toast("Choose a folder to index…");
+      var snap = await ipc.invoke(CH.brainSourcesAdd, {});
+      if (!snap || snap.canceled) return;
+      syncBrainBadges(snap);
+      ingestBrainData(snap);
+      var src = snap.source || null;
+      toast(src ? "Indexed " + src.label + " (" + (src.nodeCount || 0) + " notes)" : "Folder indexed");
+    } catch (err) {
+      toast(err?.message || "Could not add folder");
+    }
+  }
+
+  function renderGraphInspector() {
+    var insp = el.graphInspector;
+    if (!insp) return;
+    var node = graphCtrl.selectedId ? graphCtrl.nodeMap.get(graphCtrl.selectedId) : null;
+    if (!node) {
+      insp.classList.remove("fr-on");
+      insp.textContent = "";
+      return;
+    }
+    insp.classList.add("fr-on");
+    insp.textContent = "";
+
+    var head = h("div", "fr-g-insp-head");
+    head.appendChild(h("div", "fr-g-insp-title", node.label));
+    var closeInsp = h("button", "fr-close", "\u00d7");
+    closeInsp.type = "button";
+    closeInsp.addEventListener("click", function () {
+      graphCtrl.selectedId = null;
+      renderGraphOutline();
+      renderGraphInspector();
+    });
+    head.appendChild(closeInsp);
+    insp.appendChild(head);
+
+    var metaRow = h("div");
+    metaRow.style.display = "flex";
+    metaRow.style.alignItems = "center";
+    metaRow.style.gap = "8px";
+    metaRow.appendChild(h("span", "fr-g-insp-type", node.type));
+    metaRow.appendChild(h("span", "fr-note", "deg " + (node.deg || 0) + " · wt " + Number(node.weight || 1).toFixed(1)));
+    insp.appendChild(metaRow);
+
+    if (node.createdAt || node.updatedAt) {
+      var tsLine = (node.createdAt ? "Created: " + fmtDate(node.createdAt) : "") +
+        (node.createdAt && node.updatedAt ? " · " : "") +
+        (node.updatedAt ? "Updated: " + fmtDate(node.updatedAt) : "");
+      insp.appendChild(h("div", "fr-note", tsLine));
+    }
+    if (node.tags && node.tags.length) {
+      var tagsWrap = h("div", "fr-g-insp-tags");
+      node.tags.forEach(function (t) { tagsWrap.appendChild(h("span", "fr-g-insp-tag", "#" + t)); });
+      insp.appendChild(tagsWrap);
+    }
+
+    var chatUuid = "";
+    if (node.meta && node.meta.chatUuid) chatUuid = String(node.meta.chatUuid);
+    else if (node.type === "chat" && String(node.id).startsWith("chat_")) chatUuid = String(node.id).slice(5);
+
+    var inspActs = h("div", "fr-g-insp-actions");
+    if (chatUuid && /^[a-f0-9-]{36}$/i.test(chatUuid)) {
+      var openChatBtn = h("button", "fr-g-btn fr-primary", "Open chat in Claude");
+      openChatBtn.type = "button";
+      openChatBtn.addEventListener("click", function () {
+        closeGraphView();
+        location.href = "https://claude.ai/chat/" + chatUuid;
+      });
+      inspActs.appendChild(openChatBtn);
+    }
+    var delNodeBtn = h("button", "fr-g-btn fr-danger", "Delete Node");
+    delNodeBtn.type = "button";
+    delNodeBtn.addEventListener("click", async function () {
+      try {
+        var res = await ipc.invoke(CH.brainDelete, node.id);
+        graphCtrl.selectedId = null;
+        if (res) {
+          syncBrainBadges(res);
+          ingestBrainData(res);
+        } else {
+          await refreshBrainState();
+        }
+        toast("Node deleted");
+      } catch (err) {
+        toast(err?.message || "Failed to delete node");
+      }
+    });
+    inspActs.appendChild(delNodeBtn);
+    insp.appendChild(inspActs);
+
+    insp.appendChild(h("div", "fr-g-insp-sec", "Notes"));
+    insp.appendChild(h("div", "fr-g-insp-desc", node.description || "(No description recorded yet)"));
+
+    if (node.meta && node.meta.path) {
+      insp.appendChild(h("div", "fr-g-insp-sec", "File Path"));
+      insp.appendChild(h("div", "fr-row-path", String(node.meta.path)));
+    }
+
+    if (chatUuid && /^[a-f0-9-]{36}$/i.test(chatUuid)) {
+      insp.appendChild(h("div", "fr-g-insp-sec", "Conversation Preview"));
+      var previewBox = h("div", "fr-g-insp-msgs");
+      previewBox.appendChild(h("div", "fr-note", "Loading conversation messages…"));
+      insp.appendChild(previewBox);
+      var selectedAtFetch = node.id;
+      ipc.invoke(CH.localChatGet, chatUuid).then(function (raw) {
+        if (graphCtrl.selectedId !== selectedAtFetch || !previewBox.isConnected) return;
+        previewBox.textContent = "";
+        var msgs = raw && Array.isArray(raw.chat_messages) ? raw.chat_messages : (raw && Array.isArray(raw.messages) ? raw.messages : []);
+        var cleanMsgs = [];
+        for (var i = 0; i < msgs.length; i++) {
+          var m = msgs[i];
+          if (!m) continue;
+          var rawTxt = typeof m.text === "string" ? m.text : (Array.isArray(m.content) ? m.content.map(function (b) { return (b && (b.text || b.thinking)) || ""; }).filter(Boolean).join("\n") : "");
+          if (!rawTxt || rawTxt.trimStart().startsWith("FORMA_TOOL_RESULT ")) continue;
+          rawTxt = rawTxt.replace(/\[FORMA_CONTEXT\][\s\S]*?\[\/FORMA_CONTEXT\]\s*/g, "").trim();
+          if (!rawTxt) continue;
+          var who = (m.sender === "human" || m.role === "user") ? "You" : "Claude";
+          cleanMsgs.push({ who: who, text: rawTxt });
+        }
+        if (!cleanMsgs.length) {
+          previewBox.appendChild(h("div", "fr-note", "No archived message text available locally yet."));
+          return;
+        }
+        var slice = cleanMsgs.slice(-6);
+        slice.forEach(function (cm) {
+          var card = h("div", "fr-g-insp-msg");
+          card.appendChild(h("div", "fr-g-insp-msg-who", cm.who));
+          card.appendChild(h("div", null, cm.text.length > 360 ? cm.text.slice(0, 360) + "…" : cm.text));
+          previewBox.appendChild(card);
+        });
+      }).catch(function () {
+        if (graphCtrl.selectedId !== selectedAtFetch || !previewBox.isConnected) return;
+        previewBox.textContent = "";
+        previewBox.appendChild(h("div", "fr-note", "Could not load local conversation preview."));
+      });
+    }
+
+    var outEdges = graphCtrl.edges.filter(function (e) { return e.source === node.id; });
+    var inEdges = graphCtrl.edges.filter(function (e) { return e.target === node.id; });
+    insp.appendChild(h("div", "fr-g-insp-sec", "Linked neighbors (" + (outEdges.length + inEdges.length) + ")"));
+    if (!outEdges.length && !inEdges.length) {
+      insp.appendChild(h("div", "fr-note", "No connections yet."));
+    } else {
+      outEdges.forEach(function (e) {
+        var tgt = graphCtrl.nodeMap.get(e.target);
+        if (!tgt) return;
+        var b = h("button", "fr-g-link-btn");
+        b.type = "button";
+        b.appendChild(h("span", null, "→ " + tgt.label));
+        b.appendChild(h("span", "fr-g-link-rel", e.relation));
+        b.addEventListener("click", function () {
+          graphCtrl.selectedId = tgt.id;
+          renderGraphOutline();
+          renderGraphInspector();
+        });
+        insp.appendChild(b);
+      });
+      inEdges.forEach(function (e) {
+        var src = graphCtrl.nodeMap.get(e.source);
+        if (!src) return;
+        var b = h("button", "fr-g-link-btn");
+        b.type = "button";
+        b.appendChild(h("span", null, "← " + src.label));
+        b.appendChild(h("span", "fr-g-link-rel", e.relation));
+        b.addEventListener("click", function () {
+          graphCtrl.selectedId = src.id;
+          renderGraphOutline();
+          renderGraphInspector();
+        });
+        insp.appendChild(b);
+      });
+    }
+  }
+
+  function stepGraphPhysics() {
+    var nodes = graphCtrl.nodes;
+    var edges = graphCtrl.edges;
+    var nLen = nodes.length;
+    if (!nLen) return;
+
+    if (graphCtrl.mode === "2d") {
+      var repulse = 2600;
+      for (var i = 0; i < nLen; i++) {
+        var a = nodes[i];
+        // Gentle center gravity
+        a.vx += -a.x * 0.0042;
+        a.vy += -a.y * 0.0042;
+        for (var j = i + 1; j < nLen; j++) {
+          var b = nodes[j];
+          var dx = a.x - b.x;
+          var dy = a.y - b.y;
+          var d2 = dx * dx + dy * dy + 18;
+          if (d2 > 90000) continue;
+          var sameType = a.type === b.type ? 0.72 : 1.05;
+          var f = (repulse * sameType) / d2;
+          var d = Math.sqrt(d2);
+          var fx = (dx / d) * f;
+          var fy = (dy / d) * f;
+          a.vx += fx;
+          a.vy += fy;
+          b.vx -= fx;
+          b.vy -= fy;
+        }
+      }
+      for (var k = 0; k < edges.length; k++) {
+        var e = edges[k];
+        var s = graphCtrl.nodeMap.get(e.source);
+        var t = graphCtrl.nodeMap.get(e.target);
+        if (!s || !t) continue;
+        var edx = t.x - s.x;
+        var edy = t.y - s.y;
+        var ed = Math.sqrt(edx * edx + edy * edy) || 1;
+        var targetLen = 92;
+        var pull = (ed - targetLen) * 0.022;
+        var px = (edx / ed) * pull;
+        var py = (edy / ed) * pull;
+        s.vx += px;
+        s.vy += py;
+        t.vx -= px;
+        t.vy -= py;
+      }
+      for (var m = 0; m < nLen; m++) {
+        var nd = nodes[m];
+        if (graphCtrl.drag.active && graphCtrl.drag.node === nd) {
+          nd.vx = 0;
+          nd.vy = 0;
+          continue;
+        }
+        nd.vx *= 0.84;
+        nd.vy *= 0.84;
+        nd.x += Math.max(-14, Math.min(14, nd.vx));
+        nd.y += Math.max(-14, Math.min(14, nd.vy));
+      }
+    } else {
+      // 3D Force-directed sphere relaxation
+      var rep3 = 3400;
+      for (var i3 = 0; i3 < nLen; i3++) {
+        var a3 = nodes[i3];
+        // Pull gently toward sphere shell radius ~190
+        var rCur = Math.sqrt(a3.x3 * a3.x3 + a3.y3 * a3.y3 + a3.z3 * a3.z3) || 1;
+        var rPull = (185 - rCur) * 0.008;
+        a3.vx3 += (a3.x3 / rCur) * rPull - a3.x3 * 0.0015;
+        a3.vy3 += (a3.y3 / rCur) * rPull - a3.y3 * 0.0015;
+        a3.vz3 += (a3.z3 / rCur) * rPull - a3.z3 * 0.0015;
+        for (var j3 = i3 + 1; j3 < nLen; j3++) {
+          var b3 = nodes[j3];
+          var dx3 = a3.x3 - b3.x3;
+          var dy3 = a3.y3 - b3.y3;
+          var dz3 = a3.z3 - b3.z3;
+          var d2_3 = dx3 * dx3 + dy3 * dy3 + dz3 * dz3 + 25;
+          if (d2_3 > 140000) continue;
+          var f3 = rep3 / d2_3;
+          var d3 = Math.sqrt(d2_3);
+          var fx3 = (dx3 / d3) * f3;
+          var fy3 = (dy3 / d3) * f3;
+          var fz3 = (dz3 / d3) * f3;
+          a3.vx3 += fx3; a3.vy3 += fy3; a3.vz3 += fz3;
+          b3.vx3 -= fx3; b3.vy3 -= fy3; b3.vz3 -= fz3;
+        }
+      }
+      for (var k3 = 0; k3 < edges.length; k3++) {
+        var e3 = edges[k3];
+        var s3 = graphCtrl.nodeMap.get(e3.source);
+        var t3 = graphCtrl.nodeMap.get(e3.target);
+        if (!s3 || !t3) continue;
+        var edx3 = t3.x3 - s3.x3;
+        var edy3 = t3.y3 - s3.y3;
+        var edz3 = t3.z3 - s3.z3;
+        var ed3 = Math.sqrt(edx3 * edx3 + edy3 * edy3 + edz3 * edz3) || 1;
+        var pull3 = (ed3 - 115) * 0.022;
+        s3.vx3 += (edx3 / ed3) * pull3;
+        s3.vy3 += (edy3 / ed3) * pull3;
+        s3.vz3 += (edz3 / ed3) * pull3;
+        t3.vx3 -= (edx3 / ed3) * pull3;
+        t3.vy3 -= (edy3 / ed3) * pull3;
+        t3.vz3 -= (edz3 / ed3) * pull3;
+      }
+      for (var m3 = 0; m3 < nLen; m3++) {
+        var nd3 = nodes[m3];
+        if (graphCtrl.drag.active && graphCtrl.drag.node === nd3) {
+          nd3.vx3 = 0; nd3.vy3 = 0; nd3.vz3 = 0;
+          continue;
+        }
+        nd3.vx3 *= 0.84; nd3.vy3 *= 0.84; nd3.vz3 *= 0.84;
+        nd3.x3 += Math.max(-12, Math.min(12, nd3.vx3));
+        nd3.y3 += Math.max(-12, Math.min(12, nd3.vy3));
+        nd3.z3 += Math.max(-12, Math.min(12, nd3.vz3));
+      }
+    }
+  }
+
+  function drawGraphFrame() {
+    var canvas = el.graphCanvas;
+    if (!canvas || !graphCtrl.open) return;
+    var rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) {
+      graphCtrl.raf = requestAnimationFrame(drawGraphFrame);
+      return;
+    }
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    var cw = Math.round(rect.width * dpr);
+    var ch = Math.round(rect.height * dpr);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw;
+      canvas.height = ch;
+    }
+
+    stepGraphPhysics();
+    graphCtrl.t += 0.014;
+
+    var ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    var W = rect.width;
+    var H = rect.height;
+
+    // Charcoal Obsidian backdrop
+    ctx.fillStyle = "#161618";
+    ctx.fillRect(0, 0, W, H);
+
+    var nodes = graphCtrl.nodes;
+    var edges = graphCtrl.edges;
+    if (!nodes.length) {
+      graphCtrl.raf = requestAnimationFrame(drawGraphFrame);
+      return;
+    }
+
+    var focusId = graphCtrl.hoveredId || graphCtrl.selectedId;
+    var neighborSet = null;
+    if (focusId) {
+      neighborSet = new Set([focusId]);
+      edges.forEach(function (e) {
+        if (e.source === focusId) neighborSet.add(e.target);
+        if (e.target === focusId) neighborSet.add(e.source);
+      });
+    }
+
+    var matchSet = new Set();
+    nodes.forEach(function (n) {
+      if (nodeMatchesFilter(n)) matchSet.add(n.id);
+    });
+
+    // Project coordinates
+    var cosY = Math.cos(graphCtrl.cam.yaw);
+    var sinY = Math.sin(graphCtrl.cam.yaw);
+    var cosP = Math.cos(graphCtrl.cam.pitch);
+    var sinP = Math.sin(graphCtrl.cam.pitch);
+
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      var baseR = Math.max(3.6, Math.min(16, 3.6 + Math.sqrt(n.deg + n.weight * 0.5) * 2.15));
+      if (graphCtrl.mode === "2d") {
+        n.sx = W * 0.5 + graphCtrl.cam.x + n.x * graphCtrl.cam.zoom;
+        n.sy = H * 0.5 + graphCtrl.cam.y + n.y * graphCtrl.cam.zoom;
+        n.sr = baseR * Math.max(0.55, Math.min(1.5, Math.sqrt(graphCtrl.cam.zoom)));
+        n.depth = 0;
+      } else {
+        // Rotate 3D coordinates by yaw & pitch
+        var rx = n.x3 * cosY - n.z3 * sinY;
+        var rz1 = n.x3 * sinY + n.z3 * cosY;
+        var ry = n.y3 * cosP - rz1 * sinP;
+        var rz = n.y3 * sinP + rz1 * cosP;
+        var fov = graphCtrl.cam.dist;
+        var denom = Math.max(120, fov + rz);
+        var persp = fov / denom;
+        n.sx = W * 0.5 + graphCtrl.cam.x + rx * persp;
+        n.sy = H * 0.5 + graphCtrl.cam.y + ry * persp;
+        n.sr = Math.max(2.6, baseR * 1.25 * persp);
+        n.depth = rz;
+      }
+    }
+
+    // Draw curved directed edges + flowing particles
+    for (var ei = 0; ei < edges.length; ei++) {
+      var ed = edges[ei];
+      var src = graphCtrl.nodeMap.get(ed.source);
+      var dst = graphCtrl.nodeMap.get(ed.target);
+      if (!src || !dst) continue;
+      var eVisible = matchSet.has(src.id) || matchSet.has(dst.id);
+      var eFocus = focusId ? (src.id === focusId || dst.id === focusId) : false;
+      var alpha = !eVisible ? 0.04 : (focusId ? (eFocus ? 0.56 : 0.08) : 0.22);
+      if (graphCtrl.mode === "3d") {
+        var avgZ = (src.depth + dst.depth) * 0.5;
+        alpha *= Math.max(0.28, Math.min(1.1, 1 - avgZ / 520));
+      }
+
+      var dx = dst.sx - src.sx;
+      var dy = dst.sy - src.sy;
+      var len = Math.sqrt(dx * dx + dy * dy) || 1;
+      var nx = -dy / len;
+      var ny = dx / len;
+      var curve = Math.min(32, len * 0.16);
+      var cpx = (src.sx + dst.sx) * 0.5 + nx * curve;
+      var cpy = (src.sy + dst.sy) * 0.5 + ny * curve;
+
+      ctx.beginPath();
+      ctx.moveTo(src.sx, src.sy);
+      ctx.quadraticCurveTo(cpx, cpy, dst.sx, dst.sy);
+      ctx.strokeStyle = eFocus
+        ? "rgba(255, 255, 255, " + alpha.toFixed(3) + ")"
+        : "rgba(212, 212, 218, " + alpha.toFixed(3) + ")";
+      ctx.lineWidth = eFocus ? 1.35 : 0.85;
+      ctx.stroke();
+
+      // Animated directional particle / arrowhead along curve
+      if (eVisible && (!focusId || eFocus)) {
+        var phase = (graphCtrl.t * 0.48 + (ei * 0.19)) % 1;
+        var inv = 1 - phase;
+        var px = inv * inv * src.sx + 2 * inv * phase * cpx + phase * phase * dst.sx;
+        var py = inv * inv * src.sy + 2 * inv * phase * cpy + phase * phase * dst.sy;
+        var tx = 2 * inv * (cpx - src.sx) + 2 * phase * (dst.sx - cpx);
+        var ty = 2 * inv * (cpy - src.sy) + 2 * phase * (dst.sy - cpy);
+        var ang = Math.atan2(ty, tx);
+        var sz = graphCtrl.mode === "3d" ? 4.2 : 3.2;
+
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(ang);
+        ctx.beginPath();
+        ctx.moveTo(sz, 0);
+        ctx.lineTo(-sz * 0.85, sz * 0.62);
+        ctx.lineTo(-sz * 0.45, 0);
+        ctx.lineTo(-sz * 0.85, -sz * 0.62);
+        ctx.closePath();
+        ctx.fillStyle = eFocus ? "rgba(255,255,255,0.95)" : "rgba(244,244,245,0.68)";
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Sort nodes back-to-front in 3D (or by degree in 2D)
+    var drawList = nodes.slice().sort(function (a, b) {
+      if (graphCtrl.mode === "3d") return b.depth - a.depth;
+      return a.deg - b.deg;
+    });
+
+    for (var ni = 0; ni < drawList.length; ni++) {
+      var nd = drawList[ni];
+      var isMatch = matchSet.has(nd.id);
+      var isSel = nd.id === graphCtrl.selectedId;
+      var isHov = nd.id === graphCtrl.hoveredId;
+      var isNear = neighborSet ? neighborSet.has(nd.id) : true;
+      var nAlpha = !isMatch ? 0.12 : (focusId ? (isNear ? 1 : 0.22) : 0.92);
+      if (graphCtrl.mode === "3d") {
+        nAlpha *= Math.max(0.32, Math.min(1, 1 - nd.depth / 560));
+      }
+
+      // Soft obsidian monochrome glow halo
+      if (isSel || isHov || nd.deg >= 3) {
+        var glowR = nd.sr * (isSel || isHov ? 2.8 : 2.1);
+        var g = ctx.createRadialGradient(nd.sx, nd.sy, nd.sr * 0.3, nd.sx, nd.sy, glowR);
+        g.addColorStop(0, "rgba(255, 255, 255, " + ((isSel || isHov ? 0.38 : 0.16) * nAlpha).toFixed(3) + ")");
+        g.addColorStop(1, "rgba(255, 255, 255, 0)");
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(nd.sx, nd.sy, glowR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.beginPath();
+      ctx.arc(nd.sx, nd.sy, nd.sr, 0, Math.PI * 2);
+      if (graphCtrl.mode === "3d") {
+        // 3D sphere shading matching Obsidian 3D Graph View
+        var sg = ctx.createRadialGradient(
+          nd.sx - nd.sr * 0.34,
+          nd.sy - nd.sr * 0.34,
+          nd.sr * 0.08,
+          nd.sx,
+          nd.sy,
+          nd.sr,
+        );
+        sg.addColorStop(0, "rgba(255, 255, 255, " + nAlpha.toFixed(3) + ")");
+        sg.addColorStop(0.55, "rgba(186, 186, 194, " + nAlpha.toFixed(3) + ")");
+        sg.addColorStop(1, "rgba(74, 74, 82, " + nAlpha.toFixed(3) + ")");
+        ctx.fillStyle = sg;
+      } else {
+        ctx.fillStyle = isSel || isHov
+          ? "rgba(255, 255, 255, " + nAlpha.toFixed(3) + ")"
+          : "rgba(218, 218, 224, " + nAlpha.toFixed(3) + ")";
+      }
+      ctx.fill();
+
+      if (isSel || isHov) {
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+      }
+
+      // Floating label
+      var showLabel =
+        isSel ||
+        isHov ||
+        (neighborSet && neighborSet.has(nd.id)) ||
+        (graphCtrl.query && isMatch) ||
+        (graphCtrl.mode === "2d" && (graphCtrl.cam.zoom >= 0.85 || nd.deg >= 2 || nodes.length <= 28)) ||
+        (graphCtrl.mode === "3d" && (nd.depth < 110 || nd.deg >= 2 || nodes.length <= 30));
+
+      if (showLabel && isMatch) {
+        ctx.font = (isSel || isHov ? "600 13px" : "500 12px") + ' -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif';
+        ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+        ctx.shadowBlur = 4;
+        ctx.fillStyle = "rgba(244, 244, 247, " + (Math.min(1, nAlpha * 0.96)).toFixed(3) + ")";
+        ctx.textAlign = "center";
+        ctx.fillText(nd.label.slice(0, 44), nd.sx, nd.sy + nd.sr + 15);
+        ctx.shadowBlur = 0;
+      }
+    }
+
+    graphCtrl.raf = requestAnimationFrame(drawGraphFrame);
+  }
+
+  function hitTestGraphNode(mx, my) {
+    var best = null;
+    var bestDist = Infinity;
+    for (var i = graphCtrl.nodes.length - 1; i >= 0; i--) {
+      var n = graphCtrl.nodes[i];
+      var dx = mx - n.sx;
+      var dy = my - n.sy;
+      var hitR = Math.max(9, n.sr + 5);
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (d <= hitR && d < bestDist) {
+        best = n;
+        bestDist = d;
+      }
+    }
+    return best;
+  }
+
+  function buildGraphOverlay(root) {
+    var overlay = h("div");
+    overlay.id = "fr-graph-overlay";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-label", "OptiGehirn Knowledge Graph");
+    overlay.addEventListener("mousedown", function (e) {
+      if (e.target === overlay) closeGraphView();
+    });
+
+    var win = h("div", "fr-g-win");
+    var bar = h("div", "fr-g-bar");
+
+    var brand = h("div", "fr-g-brand");
+    brand.innerHTML = svgBrain() + "<span>OptiGehirn</span>";
+    bar.appendChild(brand);
+
+    var stats = h("span", "fr-g-stats", "0 nodes · 0 edges");
+    el.graphStats = stats;
+    bar.appendChild(stats);
+
+    var search = h("input", "fr-g-search");
+    search.type = "search";
+    search.placeholder = "Filter nodes, tags, types…";
+    search.addEventListener("input", function () {
+      graphCtrl.query = search.value || "";
+      renderGraphOutline();
+    });
+    bar.appendChild(search);
+
+    var pills = h("div", "fr-g-pills");
+    ["all", "concept", "file", "command", "insight", "bug", "chat"].forEach(function (tp) {
+      var p = h("button", "fr-g-pill" + (tp === "all" ? " fr-on" : ""), tp === "all" ? "All" : tp);
+      p.type = "button";
+      p.addEventListener("click", function () {
+        graphCtrl.typeFilter = tp;
+        Array.prototype.forEach.call(pills.querySelectorAll(".fr-g-pill"), function (b) {
+          b.classList.toggle("fr-on", b === p);
+        });
+        renderGraphOutline();
+      });
+      pills.appendChild(p);
+    });
+    bar.appendChild(pills);
+
+    var right = h("div", "fr-g-right");
+    var seg = h("div", "fr-g-seg");
+    var btn2d = h("button", "fr-on", "2D");
+    btn2d.type = "button";
+    var btn3d = h("button", "", "3D");
+    btn3d.type = "button";
+    btn2d.addEventListener("click", function () {
+      graphCtrl.mode = "2d";
+      btn2d.classList.add("fr-on");
+      btn3d.classList.remove("fr-on");
+    });
+    btn3d.addEventListener("click", function () {
+      graphCtrl.mode = "3d";
+      btn3d.classList.add("fr-on");
+      btn2d.classList.remove("fr-on");
+    });
+    seg.appendChild(btn2d);
+    seg.appendChild(btn3d);
+    right.appendChild(seg);
+
+    var outlineToggleBtn = h("button", "fr-g-btn", "Nodes");
+    outlineToggleBtn.type = "button";
+    outlineToggleBtn.title = "Toggle Nodes Outline";
+    var addBtn = h("button", "fr-g-btn fr-primary", "+ Add Note");
+    addBtn.type = "button";
+    var refBtn = h("button", "fr-g-btn", "Refresh");
+    refBtn.type = "button";
+    refBtn.addEventListener("click", function () { refreshBrainState(); });
+    var clrBtn = h("button", "fr-g-btn", "Clear");
+    clrBtn.type = "button";
+    var clrConfirm = false;
+    clrBtn.addEventListener("click", async function () {
+      if (!clrConfirm) {
+        clrConfirm = true;
+        clrBtn.textContent = "Confirm Clear?";
+        setTimeout(function () { clrConfirm = false; clrBtn.textContent = "Clear"; }, 3000);
+        return;
+      }
+      clrConfirm = false;
+      clrBtn.textContent = "Clear";
+      var snap = await ipc.invoke(CH.brainClear);
+      syncBrainBadges(snap);
+      ingestBrainData(snap);
+      toast("OptiGehirn cleared");
+    });
+    var closeBtn = h("button", "fr-close", "\u00d7");
+    closeBtn.type = "button";
+    closeBtn.addEventListener("click", closeGraphView);
+
+    right.appendChild(outlineToggleBtn);
+    right.appendChild(addBtn);
+    right.appendChild(refBtn);
+    right.appendChild(clrBtn);
+    right.appendChild(closeBtn);
+    bar.appendChild(right);
+    win.appendChild(bar);
+
+    var stage = h("div", "fr-g-stage");
+    var outline = h("div", "fr-g-outline");
+    outline.id = "fr-graph-outline";
+    var outlineHead = h("div", "fr-g-outline-head");
+    var outlineCount = h("span", null, "Nodes (0)");
+    el.graphOutlineCount = outlineCount;
+    var outlineCollapseBtn = h("button", "fr-close", "‹");
+    outlineCollapseBtn.type = "button";
+    outlineCollapseBtn.title = "Collapse outline";
+    outlineCollapseBtn.addEventListener("click", function () {
+      outline.classList.add("fr-collapsed");
+    });
+    outlineHead.appendChild(outlineCount);
+    outlineHead.appendChild(outlineCollapseBtn);
+    var outlineList = h("div", "fr-g-outline-list");
+    el.graphOutlineList = outlineList;
+    var sourcesBox = h("div", "fr-g-sources");
+    sourcesBox.id = "fr-graph-sources";
+    el.graphSources = sourcesBox;
+    outline.appendChild(outlineHead);
+    outline.appendChild(sourcesBox);
+    outline.appendChild(outlineList);
+    outlineToggleBtn.addEventListener("click", function () {
+      outline.classList.toggle("fr-collapsed");
+    });
+    stage.appendChild(outline);
+
+    var canvas = document.createElement("canvas");
+    canvas.id = "fr-graph-canvas";
+    el.graphCanvas = canvas;
+    stage.appendChild(canvas);
+
+    var empty = h("div", "fr-g-empty");
+    empty.innerHTML = '<div style="font-size:15px;font-weight:600;color:#ececef">OptiGehirn is empty</div>' +
+      '<div style="font-size:12.5px;max-width:340px">Claude automatically records insights, files, commands, and bugs here — or click <b>+ Add Note</b> to create a node.</div>';
+    el.graphEmpty = empty;
+    stage.appendChild(empty);
+
+    stage.appendChild(h("div", "fr-g-hint", "Drag background to pan / 3D orbit · Scroll to zoom · Drag nodes · Click node to inspect"));
+
+    // Quick Add Note popover
+    var addPop = h("div", "fr-g-add-pop");
+    var nTitle = h("input", "fr-input");
+    nTitle.placeholder = "Node title (e.g. Auth Token Flow)";
+    var nType = h("select", "fr-select");
+    ["insight", "concept", "file", "command", "bug", "chat", "account"].forEach(function (tp) {
+      var o = h("option", null, tp);
+      o.value = tp;
+      nType.appendChild(o);
+    });
+    var nDesc = h("textarea", "fr-textarea");
+    nDesc.style.minHeight = "68px";
+    nDesc.placeholder = "Details or takeaway…";
+    var nTags = h("input", "fr-input");
+    nTags.placeholder = "Tags (comma-separated)";
+    var nLink = h("input", "fr-input");
+    nLink.placeholder = "Link to existing node label (optional)";
+    var addActs = h("div", "fr-actions");
+    addActs.style.marginTop = "4px";
+    var saveNoteBtn = h("button", "fr-g-btn fr-primary", "Save");
+    saveNoteBtn.type = "button";
+    var cancelNoteBtn = h("button", "fr-g-btn", "Cancel");
+    cancelNoteBtn.type = "button";
+    addActs.appendChild(saveNoteBtn);
+    addActs.appendChild(cancelNoteBtn);
+    addPop.appendChild(h("div", "fr-g-insp-sec", "New Knowledge Node"));
+    addPop.appendChild(nTitle);
+    addPop.appendChild(nType);
+    addPop.appendChild(nDesc);
+    addPop.appendChild(nTags);
+    addPop.appendChild(nLink);
+    addPop.appendChild(addActs);
+    stage.appendChild(addPop);
+
+    addBtn.addEventListener("click", function () {
+      addPop.classList.toggle("fr-on");
+      if (addPop.classList.contains("fr-on")) nTitle.focus();
+    });
+    cancelNoteBtn.addEventListener("click", function () { addPop.classList.remove("fr-on"); });
+    saveNoteBtn.addEventListener("click", async function () {
+      var lbl = nTitle.value.trim();
+      if (!lbl) { nTitle.focus(); return; }
+      var tags = nTags.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+      var edges = [];
+      if (nLink.value.trim()) {
+        edges.push({ source: lbl, target: nLink.value.trim(), relation: "relates_to" });
+      }
+      await ipc.invoke(CH.brainWrite, {
+        nodes: [{ label: lbl, type: nType.value, description: nDesc.value.trim(), tags: tags }],
+        edges: edges,
+        markUnread: false,
+      });
+      nTitle.value = "";
+      nDesc.value = "";
+      nTags.value = "";
+      nLink.value = "";
+      addPop.classList.remove("fr-on");
+      await refreshBrainState();
+      toast("Added to OptiGehirn");
+    });
+
+    var insp = h("div", "fr-g-inspector");
+    el.graphInspector = insp;
+    stage.appendChild(insp);
+
+    // Canvas mouse interactions
+    canvas.addEventListener("mousedown", function (e) {
+      var r = canvas.getBoundingClientRect();
+      var mx = e.clientX - r.left;
+      var my = e.clientY - r.top;
+      var hit = hitTestGraphNode(mx, my);
+      graphCtrl.drag.active = true;
+      graphCtrl.drag.moved = false;
+      graphCtrl.drag.sx = mx;
+      graphCtrl.drag.sy = my;
+      graphCtrl.drag.cx = graphCtrl.cam.x;
+      graphCtrl.drag.cy = graphCtrl.cam.y;
+      graphCtrl.drag.yaw = graphCtrl.cam.yaw;
+      graphCtrl.drag.pitch = graphCtrl.cam.pitch;
+      graphCtrl.drag.node = hit;
+      graphCtrl.drag.kind = hit ? "node" : (graphCtrl.mode === "3d" && !e.shiftKey ? "orbit" : "pan");
+      canvas.classList.add("dragging");
+    });
+    window.addEventListener("mousemove", function (e) {
+      if (!graphCtrl.open) return;
+      var r = canvas.getBoundingClientRect();
+      var mx = e.clientX - r.left;
+      var my = e.clientY - r.top;
+      if (graphCtrl.drag.active) {
+        var dx = mx - graphCtrl.drag.sx;
+        var dy = my - graphCtrl.drag.sy;
+        if (Math.abs(dx) > 7 || Math.abs(dy) > 7) graphCtrl.drag.moved = true;
+        if (graphCtrl.drag.kind === "node" && graphCtrl.drag.node) {
+          var nd = graphCtrl.drag.node;
+          if (graphCtrl.mode === "2d") {
+            nd.x += dx / graphCtrl.cam.zoom;
+            nd.y += dy / graphCtrl.cam.zoom;
+            graphCtrl.drag.sx = mx;
+            graphCtrl.drag.sy = my;
+          } else {
+            nd.x3 += dx * 0.9;
+            nd.y3 += dy * 0.9;
+            graphCtrl.drag.sx = mx;
+            graphCtrl.drag.sy = my;
+          }
+        } else if (graphCtrl.drag.kind === "orbit") {
+          graphCtrl.cam.yaw = graphCtrl.drag.yaw + dx * 0.007;
+          graphCtrl.cam.pitch = Math.max(-1.45, Math.min(1.45, graphCtrl.drag.pitch + dy * 0.007));
+        } else {
+          graphCtrl.cam.x = graphCtrl.drag.cx + dx;
+          graphCtrl.cam.y = graphCtrl.drag.cy + dy;
+        }
+        return;
+      }
+      var hov = hitTestGraphNode(mx, my);
+      graphCtrl.hoveredId = hov ? hov.id : null;
+      canvas.style.cursor = hov ? "pointer" : "grab";
+    });
+    window.addEventListener("mouseup", function () {
+      if (!graphCtrl.drag.active) return;
+      var wasClick = !graphCtrl.drag.moved;
+      var clickedNode = graphCtrl.drag.node;
+      graphCtrl.drag.active = false;
+      graphCtrl.drag.node = null;
+      canvas.classList.remove("dragging");
+      if (wasClick && graphCtrl.open) {
+        graphCtrl.selectedId = clickedNode ? clickedNode.id : null;
+        renderGraphOutline();
+        renderGraphInspector();
+      }
+    });
+    canvas.addEventListener("wheel", function (e) {
+      e.preventDefault();
+      var factor = e.deltaY < 0 ? 1.12 : 0.89;
+      if (graphCtrl.mode === "2d") {
+        var r = canvas.getBoundingClientRect();
+        var mx = e.clientX - r.left - r.width * 0.5;
+        var my = e.clientY - r.top - r.height * 0.5;
+        var prevZ = graphCtrl.cam.zoom;
+        var nextZ = Math.max(0.25, Math.min(3.5, prevZ * factor));
+        graphCtrl.cam.x = mx - ((mx - graphCtrl.cam.x) / prevZ) * nextZ;
+        graphCtrl.cam.y = my - ((my - graphCtrl.cam.y) / prevZ) * nextZ;
+        graphCtrl.cam.zoom = nextZ;
+      } else {
+        graphCtrl.cam.dist = Math.max(220, Math.min(1400, graphCtrl.cam.dist * factor));
+      }
+    }, { passive: false });
+
+    win.appendChild(stage);
+    overlay.appendChild(win);
+    el.graphOverlay = overlay;
+    root.appendChild(overlay);
+  }
+
+  async function openGraphView() {
+    if (!el.graphOverlay) return;
+    graphCtrl.open = true;
+    el.graphOverlay.classList.add("fr-open");
+    try {
+      var snap = await ipc.invoke(CH.brainMarkSeen);
+      syncBrainBadges(snap);
+      ingestBrainData(snap);
+    } catch {
+      await refreshBrainState();
+    }
+    if (!graphCtrl.raf) {
+      graphCtrl.raf = requestAnimationFrame(drawGraphFrame);
+    }
+  }
+
+  function closeGraphView() {
+    graphCtrl.open = false;
+    if (el.graphOverlay) el.graphOverlay.classList.remove("fr-open");
+    if (graphCtrl.raf) {
+      cancelAnimationFrame(graphCtrl.raf);
+      graphCtrl.raf = null;
+    }
+  }
+
+  function ensureSidebarGraphButton() {
+    try {
+      var existing = document.getElementById("fr-sidebar-graph-btn");
+      if (existing && existing.isConnected) return;
+      var navs = Array.prototype.slice.call(document.querySelectorAll("nav, [data-testid*='sidebar'], aside"));
+      if (!navs.length) return;
+      var anchorItem = null;
+      for (var ni = 0; ni < navs.length; ni++) {
+        var items = Array.prototype.slice.call(navs[ni].querySelectorAll("a, button"));
+        for (var i = 0; i < items.length; i++) {
+          var elIt = items[i];
+          if (elIt.id === "fr-sidebar-graph-btn") continue;
+          var txt = (elIt.getAttribute("aria-label") || elIt.textContent || "").replace(/[\uE000-\uF8FF]/g, "").trim();
+          var href = elIt.getAttribute("href") || "";
+          if (
+            /\/(plugins|artifacts|projects|recents)/i.test(href) ||
+            /(Plugins|Artefakte|Artifacts|Projekte|Projects)/i.test(txt)
+          ) {
+            anchorItem = elIt;
+          }
+        }
+        if (anchorItem) break;
+      }
+      if (!anchorItem) return;
+      var listParent = anchorItem.parentElement;
+      // If anchorItem is wrapped in an <li> or small wrapper div inside the category list, step up one level
+      if (listParent && listParent.children.length === 1 && listParent.parentElement) {
+        anchorItem = listParent;
+        listParent = listParent.parentElement;
+      }
+      if (!listParent) return;
+
+      var gBtn = document.createElement("button");
+      gBtn.id = "fr-sidebar-graph-btn";
+      gBtn.type = "button";
+      gBtn.title = "OptiGehirn Knowledge Graph (Ctrl+Alt+G)";
+      gBtn.innerHTML =
+        svgBrain() +
+        '<span class="fr-sg-label">Graph</span>' +
+        '<span class="fr-sg-ind"><span class="fr-graph-dot"></span><span class="fr-graph-badge"></span></span>';
+      gBtn.addEventListener("click", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        openGraphView();
+      });
+      if (anchorItem.nextSibling) listParent.insertBefore(gBtn, anchorItem.nextSibling);
+      else listParent.appendChild(gBtn);
+      syncBrainBadges();
+    } catch {}
   }
 
   // ------------------------------------------------------------------- lock
@@ -4708,8 +9912,9 @@
     var indicator = h("span", "forma-mode-indicator");
     modeTabs.appendChild(indicator);
     [
+      ["plan", "Plan"],
       ["read", "Read"],
-      ["confirm", "Confirm"],
+      ["confirm", "Ask"],
       ["full", "Full access"],
     ].forEach(function (def) {
       var mb = h("button", def[0] === "full" ? "active" : "", def[1]);
@@ -4774,6 +9979,33 @@
     });
     el.stripTools = stripTools;
 
+    var stripModel = h("button", "forma-strip-btn");
+    stripModel.type = "button";
+    stripModel.textContent = "Auto";
+    stripModel.addEventListener("mousedown", function (e) { e.preventDefault(); });
+    stripModel.addEventListener("click", async function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        var cur = (state.agent && state.agent.model) || "";
+        var idx = -1;
+        MODEL_CATALOG.forEach(function (m, i) { if (m.id === cur) idx = i; });
+        var next = MODEL_CATALOG[(idx + 1) % MODEL_CATALOG.length];
+        state.agent = await ipc.invoke(CH.agentSetConfig, { model: next.id });
+        syncCodeUi();
+        toast("Model: " + next.label);
+      } catch (err) {
+        toast(err && err.message ? err.message : "Model switch failed");
+      }
+    });
+    stripModel.addEventListener("contextmenu", function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      state.tab = "code";
+      openPanel();
+    });
+    el.stripModel = stripModel;
+
     var stripStatus = h("span", "forma-live-state", "24 tools ready");
     el.stripStatus = stripStatus;
 
@@ -4783,9 +10015,8 @@
     stripStop.addEventListener("click", function (e) {
       e.preventDefault();
       e.stopPropagation();
-      state.thinkingState = null;
       ipc.invoke(CH.agentStop);
-      renderThinkingBanner();
+      finalizeRunningTools("done");
       updateStripLiveState();
     });
     el.stripStop = stripStop;
@@ -4793,6 +10024,7 @@
     strip.appendChild(modeTabs);
     strip.appendChild(stripFolder);
     strip.appendChild(stripTools);
+    strip.appendChild(stripModel);
     strip.appendChild(stripStatus);
     strip.appendChild(stripStop);
     strip.appendChild(arch);
@@ -4806,34 +10038,142 @@
     toastEl.setAttribute("role", "status");
     el.toast = toastEl;
 
-    buildPanel();
+    var summaryToastEl = h("div");
+    summaryToastEl.id = "fr-summary-toast";
+    summaryToastEl.setAttribute("role", "status");
+    summaryToastEl.addEventListener("mouseenter", function () {
+      if (state.summaryToastTimer) {
+        clearTimeout(state.summaryToastTimer);
+        state.summaryToastTimer = null;
+      }
+    });
+    summaryToastEl.addEventListener("mouseleave", function () {
+      if (summaryToastEl.classList.contains("fr-on") && !state.summaryToastTimer) {
+        state.summaryToastTimer = setTimeout(hideSummaryToast, 3500);
+      }
+    });
+    el.summaryToast = summaryToastEl;
 
+    buildPanel();
+    buildGraphOverlay(root);
+
+    var turnFilesBar = h("div", "forma-turn-files-bar");
+    turnFilesBar.innerHTML =
+      '<div class="forma-tf-head"><span class="forma-tf-label">Edited 0 files</span>' +
+      '<button type="button" class="forma-tf-undo" title="Ask Claude to undo this turn’s file changes">Undo</button>' +
+      '<span class="forma-tf-totals"></span><span class="forma-tf-chev">▴</span></div>' +
+      '<div class="forma-tf-list"></div>';
+    turnFilesBar.querySelector(".forma-tf-head").addEventListener("click", function (ev) {
+      if (ev.target.closest(".forma-tf-undo")) return;
+      turnFilesBar.classList.toggle("is-expanded");
+    });
+    turnFilesBar.querySelector(".forma-tf-undo").addEventListener("click", async function (ev) {
+      ev.stopPropagation();
+      var cid = (location.pathname.match(/\/chat\/([a-f0-9-]{8,})/i) || [])[1] || "default";
+      try {
+        var r = await ipc.invoke(CH.agentUndoTurn, { chatId: cid });
+        if (!r?.restored?.length && !r?.removed?.length) r = await ipc.invoke(CH.agentUndoTurn, { chatId: "default" });
+        toast("Undid turn changes (" + ((r?.restored?.length || 0) + (r?.removed?.length || 0)) + " files)");
+      } catch (err) {
+        toast(err?.message || "Couldn't undo changes");
+      }
+    });
+    el.turnFilesBar = turnFilesBar;
+
+    var slashMenu = h("div", "forma-slash-menu");
+    el.slashMenu = slashMenu;
+
+    var diffModal = h("div");
+    diffModal.id = "forma-diff-modal";
+    diffModal.innerHTML =
+      '<div class="forma-diff-box">' +
+      '<div class="forma-diff-head"><span class="forma-diff-title" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>' +
+      '<span class="forma-diff-stats"></span>' +
+      '<button type="button" class="forma-shell-copy" id="forma-diff-close">Close</button></div>' +
+      '<div class="forma-diff-body"></div></div>';
+    diffModal.addEventListener("click", function (ev) {
+      if (ev.target === diffModal || ev.target.id === "forma-diff-close") diffModal.classList.remove("is-open");
+    });
+    el.diffModal = diffModal;
+
+    root.appendChild(turnFilesBar);
+    root.appendChild(slashMenu);
     root.appendChild(strip);
+    root.appendChild(diffModal);
     root.appendChild(el.backdrop);
     root.appendChild(toastEl);
+    root.appendChild(summaryToastEl);
     document.documentElement.appendChild(root);
 
     mountLock(root);
 
     bindKeys();
     window.addEventListener("message", function (ev) {
-      if (ev.source !== window || !ev.data || !ev.data.__formaStreamState) return;
+      if (ev.source !== window || !ev.data) return;
+      if (ev.data.__formaBatchSummary) {
+        showBatchSummary(ev.data.__formaBatchSummary);
+        return;
+      }
+      if (!ev.data.__formaStreamState) return;
       var st = ev.data.__formaStreamState;
       if (st.state === "thinking") {
+        state.liveStreaming = true;
         clearDraftTool();
-        if (!state.thinkingState) state.thinkingState = { startedAt: Date.now() };
+        if (!state.thinkingState) {
+          state.thinkingState = { startedAt: Date.now(), endedAt: null, active: true, text: "", userToggled: false };
+        } else {
+          state.thinkingState.active = true;
+          state.thinkingState.endedAt = null;
+        }
+      } else if (st.state === "thinking-delta") {
+        state.liveStreaming = true;
+        if (!state.thinkingState) {
+          state.thinkingState = { startedAt: Date.now(), endedAt: null, active: true, text: "", userToggled: false };
+        }
+        state.thinkingState.active = true;
+        state.thinkingState.endedAt = null;
+        // Thinking text is not rendered by us (the native app shows it), so do
+        // not accumulate an ever-growing string on every delta.
+      } else if (st.state === "thinking-stop") {
+        if (state.thinkingState) {
+          state.thinkingState.active = false;
+          state.thinkingState.endedAt = state.thinkingState.endedAt || Date.now();
+        }
       } else if (st.state === "draft-tool") {
-        state.thinkingState = null;
+        state.liveStreaming = true;
+        if (state.thinkingState && state.thinkingState.active) {
+          state.thinkingState.active = false;
+          state.thinkingState.endedAt = Date.now();
+        }
         renderDraftTool(st.draft);
-      } else if (st.state === "answering" || st.state === "tool") {
-        clearDraftTool();
-        // When streaming real text, hide thinking banner; when running tool, tool row animates cleanly
-        if (st.state === "answering") state.thinkingState = null;
+      } else if (st.state === "tool") {
+        state.liveStreaming = true;
+        if (state.thinkingState && state.thinkingState.active) {
+          state.thinkingState.active = false;
+          state.thinkingState.endedAt = Date.now();
+        }
+      } else if (st.state === "reflecting") {
+        state.liveStreaming = true;
+        if (state.thinkingState && state.thinkingState.active) {
+          state.thinkingState.active = false;
+          state.thinkingState.endedAt = Date.now();
+        }
+        renderReflectChip();
+      } else if (st.state === "reflected") {
+        renderReflectChip();
+      } else if (st.state === "tool-done") {
+        finalizeRunningTools("done");
+      } else if (st.state === "answering") {
+        finalizeRunningTools("done");
       } else if (st.state === "done") {
-        clearDraftTool();
-        state.thinkingState = null;
+        state.liveStreaming = false;
+        if (state.reflectState && state.reflectState.active) {
+          state.reflectState.active = false;
+          renderReflectChip();
+        }
+        finalizeRunningTools("done");
       }
-      renderThinkingBanner();
+      renderThinkingCard();
       updateStripLiveState();
       ensureInlineTicker();
     });
@@ -4843,14 +10183,21 @@
     ipc.on(CH.agentEvent, function (_e, msg) {
       onAgentEvent(msg);
     });
+    ipc.on(CH.brainUpdated, function (_e, snap) {
+      syncBrainBadges(snap);
+      if (graphCtrl.open) ingestBrainData(snap);
+    });
 
     // Track composer smoothly via ResizeObserver + rAF
     startTracking();
+    ensureSidebarGraphButton();
+    setInterval(ensureSidebarGraphButton, 1200);
 
     refreshStatus().then(function () {
       if (state.status && state.status.running) setLive(true);
     });
     refreshAgent();
+    refreshBrainState();
   }
 
   if (document.readyState === "loading") {

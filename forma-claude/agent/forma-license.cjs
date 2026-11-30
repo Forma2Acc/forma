@@ -21,6 +21,15 @@ const LEASE_DOMAIN = 'FORMA-CLAUDE-LEASE-v1';
 const KEY_PREFIX = 'FORMA1';
 const AUDIENCE = 'forma-claude';
 
+/**
+ * The production Ed25519 public key, pinned in code. This is the ONLY source
+ * for envelope verification: no env override, no cached copy, no fetch.
+ * If it cannot be parsed, verification fails closed (null key).
+ */
+const PINNED_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA/4ZSXnxrrdJ3mjEByE/t516baBBaTDa0i3C7/hQZBSA=
+-----END PUBLIC KEY-----`;
+
 const RENEW_MS = 45_000;
 const RETRY_MS = 8_000;
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -139,10 +148,6 @@ class FormaLicense extends EventEmitter {
     return path.join(this.sysDir, '.fc_d.dat');
   }
 
-  get pubFile() {
-    return path.join(this.sysDir, '.fc_pub.dat');
-  }
-
   get handoffFile() {
     return path.join(this.sysDir, '.fc_handoff');
   }
@@ -175,26 +180,13 @@ class FormaLicense extends EventEmitter {
     this.device = device;
   }
 
-  /** The public key is pinned at build time; a cached copy is a fallback only. */
+  /** The pinned key is the only source; a parse failure fails closed (null key). */
   async loadPublicKey() {
-    const pinned = process.env.FORMA_PUBLIC_KEY || null;
-    if (pinned) {
-      this.publicKey = crypto.createPublicKey(pinned);
-      return;
+    try {
+      this.publicKey = crypto.createPublicKey(PINNED_PUBLIC_KEY_PEM);
+    } catch {
+      this.publicKey = null;
     }
-    try {
-      const cached = await fs.promises.readFile(this.pubFile, 'utf8');
-      this.publicKey = crypto.createPublicKey(cached);
-      return;
-    } catch {}
-    try {
-      const res = await fetch(`${this.apiUrl}/v1/public-key`, { signal: AbortSignal.timeout(8000) });
-      const json = await res.json();
-      if (json?.publicKey) {
-        this.publicKey = crypto.createPublicKey(json.publicKey);
-        await fs.promises.writeFile(this.pubFile, json.publicKey, { mode: 0o600 });
-      }
-    } catch {}
   }
 
   async loadKey() {
@@ -587,4 +579,4 @@ class FormaLicense extends EventEmitter {
   }
 }
 
-module.exports = { FormaLicense, verifyEnvelope, KEY_PREFIX, LEASE_DOMAIN, AUDIENCE };
+module.exports = { FormaLicense, verifyEnvelope, KEY_PREFIX, LEASE_DOMAIN, AUDIENCE, PINNED_PUBLIC_KEY_PEM };

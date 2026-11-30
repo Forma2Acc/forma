@@ -169,6 +169,10 @@ function patchBuildTree(buildDir) {
     if (entry === "preload.js") continue;
     copyRecursive(path.join(SRC, entry), path.join(modDir, entry));
   }
+  // The overlay stays inlined into mainView.js (sandbox-safe), but a sibling
+  // copy ships here so forma-reset/main.cjs can execute the owned hook source
+  // from its own __dirname instead of trusting renderer-supplied code.
+  fs.copyFileSync(path.join(SRC, "preload.js"), path.join(modDir, "preload.js"));
 
   // main entry hook
   let index = stripSourceMap(fs.readFileSync(indexPath, "utf8"));

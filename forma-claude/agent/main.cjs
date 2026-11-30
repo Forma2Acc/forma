@@ -37,6 +37,13 @@ try {
 } catch (err) {
   formaAgentError = String((err && err.message) || err);
 }
+let createBrainGraph = null;
+let formaBrainError = null;
+try {
+  ({ createBrainGraph } = require("./brain-graph.cjs"));
+} catch (err) {
+  formaBrainError = String((err && err.message) || err);
+}
 let forma = null;
 
 const CH = {
@@ -64,6 +71,10 @@ const CH = {
   sessionInfo: "forma:reset:session-info",
   warp: "forma:reset:warp",
   warpRotate: "forma:reset:warp-rotate",
+  egressList: "forma:reset:egress-list",
+  egressScan: "forma:reset:egress-scan",
+  vaultList: "forma:reset:vault-list",
+  vaultUse: "forma:reset:vault-use",
   openExternal: "forma:reset:open-external",
   event: "forma:reset:event",
   agentState: "forma:agent:state",
@@ -75,6 +86,7 @@ const CH = {
   agentStop: "forma:agent:stop",
   agentResetShell: "forma:agent:reset-shell",
   agentSkillCreate: "forma:agent:skill-create",
+  agentSkillRead: "forma:agent:skill-read",
   agentSkillActivate: "forma:agent:skill-activate",
   agentSkillRemove: "forma:agent:skill-remove",
   agentMcpUpsert: "forma:agent:mcp-upsert",
@@ -82,7 +94,21 @@ const CH = {
   agentMcpRemove: "forma:agent:mcp-remove",
   agentTree: "forma:agent:tree",
   agentReadPreview: "forma:agent:read-preview",
+  agentSummaries: "forma:agent:summaries",
+  agentTurnFiles: "forma:agent:turn-files",
+  agentUndoTurn: "forma:agent:undo-turn",
+  agentClearTurnFiles: "forma:agent:clear-turn-files",
+  agentFileDiff: "forma:agent:file-diff",
   agentEvent: "forma:agent:event",
+  brainState: "forma:brain:state",
+  brainWrite: "forma:brain:write",
+  brainDelete: "forma:brain:delete",
+  brainMarkSeen: "forma:brain:mark-seen",
+  brainClear: "forma:brain:clear",
+  brainUpdated: "forma:brain:updated",
+  brainSourcesAdd: "forma:brain:sources-add",
+  brainSourcesRemove: "forma:brain:sources-remove",
+  brainSourcesRescan: "forma:brain:sources-rescan",
 };
 
 const CLAUDE_ORIGIN = "https://claude.ai";
@@ -109,6 +135,7 @@ let running = null; // { id, cancelled, controller }
 let log = () => {};
 let fallbackStore = null;
 let agentCtrl = null;
+let brainGraph = null;
 
 function sendAgentEvent(channel, data) {
   for (const wc of webContents.getAllWebContents()) {
@@ -118,12 +145,24 @@ function sendAgentEvent(channel, data) {
   }
 }
 
+function getBrain() {
+  if (!brainGraph && rootDir && createBrainGraph) {
+    brainGraph = createBrainGraph({
+      rootDir,
+      onUpdate: (snap) => sendAgentEvent(CH.brainUpdated, snap),
+      log,
+    });
+  }
+  return brainGraph;
+}
+
 function getAgent() {
   if (!agentCtrl && rootDir && createAgentController) {
     agentCtrl = createAgentController({
       rootDir,
       electron: require("electron"),
       sendEvent: sendAgentEvent,
+      brainGraph: getBrain(),
       log,
     });
   }
@@ -160,6 +199,19 @@ const DEFAULT_CONFIG = {
   nameSeq: 0,
   currentEmail: "",
   useWarp: true,
+  // Egress rotation: every signup attempt gets its own outbound address.
+  // "warp" uses the local Cloudflare WARP proxy, "pool" walks proxyPool,
+  // "both" interleaves them. Direct is always the last resort.
+  egressMode: "both",
+  proxyPool: [],
+  rotateOnReset: true,
+  // Rotate to a still-valid account from the local vault when the provider
+  // refuses new signups. That is what keeps the button working during a gate.
+  vaultRotation: true,
+  vaultCooldownMin: 0,
+  // Minutes a live account is parked before it may be reused again.
+  accountCooldownMin: 0,
+  signupAttempts: 3,
 };
 
 function nowIso() {
@@ -825,6 +877,44 @@ async function warpRotate() {
   return { ok: true, before, after, rotated };
 }
 
+// WARP is always-on on this machine, so "warp" and "direct" leave through the
+// same address. Switching WARP off drops the whole machine onto the ISP
+// address: the only second exit available without a proxy pool.
+const bypass = { active: false, ip: null };
+
+async function warpBypassOn() {
+  if (bypass.active) return true;
+  const st = await warpStatus(true);
+  if (!st.available || !st.connected) return true;
+  await runWarpCli(["disconnect"], 20_000);
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const now = await warpStatus(true);
+    if (!now.connected) break;
+    await sleep(600);
+  }
+  await sleep(800);
+  bypass.active = true;
+  bypass.ip = await egressIp("");
+  log("[egress] bypass on", { ip: bypass.ip });
+  return true;
+}
+
+/** Restores WARP after a bypass attempt, whatever happened to it. */
+async function warpBypassOff() {
+  if (!bypass.active) return;
+  bypass.active = false;
+  await runWarpCli(["connect"], 25_000);
+  const deadline = Date.now() + 25_000;
+  while (Date.now() < deadline) {
+    const now = await warpStatus(true);
+    if (now.connected) break;
+    await sleep(700);
+  }
+  await sleep(700);
+  log("[egress] bypass off", { ip: await egressIp("") });
+}
+
 function warpProxyRules() {
   const port = warpState.port || 40000;
   return `http=127.0.0.1:${port};https=127.0.0.1:${port}`;
@@ -855,6 +945,232 @@ function proxiedIp() {
       (err, stdout) => resolve(err ? null : String(stdout || "").trim() || null),
     );
   });
+}
+
+// ---------------------------------------------------------------------------
+// egress rotation + signup-gate scanning
+// ---------------------------------------------------------------------------
+//
+// A signup attempt is only as good as the address it leaves from. Each attempt
+// therefore gets its own egress: WARP, a pool proxy, or the direct line. Before
+// an attempt is spent, the egress is scanned against the live login page so a
+// refused address costs a probe instead of a mailbox.
+
+const GATE_RE =
+  /f\u00fcr neue Nutzer nicht verf\u00fcgbar|not available for new users|new users are not|signups? (are )?(currently )?(disabled|closed)|unable to (sign|create)/i;
+
+function egressPath() {
+  return path.join(rootDir, "egress.json");
+}
+
+/** Accepts "host:port", "scheme://host:port", "user:pass@host:port". */
+function parseProxyEntry(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return null;
+  let scheme = "http";
+  let rest = value;
+  const m = /^([a-z0-9]+):\/\/(.+)$/i.exec(value);
+  if (m) {
+    scheme = m[1].toLowerCase();
+    rest = m[2];
+  }
+  if (!/^[^\s/]+:\d{1,5}$/.test(rest)) return null;
+  return { label: value, rules: `${scheme}://${rest}` };
+}
+
+function egressCandidates() {
+  const out = [];
+  const mode = cfg.egressMode || "both";
+  if (mode === "warp" || mode === "both") {
+    out.push({
+      id: "warp",
+      label: "Cloudflare WARP",
+      kind: "warp",
+      rules: warpProxyRules(),
+    });
+  }
+  if (mode === "pool" || mode === "both") {
+    (Array.isArray(cfg.proxyPool) ? cfg.proxyPool : []).forEach((entry, index) => {
+      const parsed = parseProxyEntry(entry);
+      if (parsed) out.push({ id: `proxy-${index}`, label: parsed.label, kind: "proxy", rules: parsed.rules });
+    });
+  }
+  out.push({ id: "direct", label: "Direct", kind: "direct", rules: "" });
+  return out;
+}
+
+/**
+ * Electron proxy rules ("http=h:p;https=h:p") are not valid for curl's -x,
+ * which wants a single proxy URL. Collapse the rules to the https entry.
+ */
+function curlProxyUrl(rules) {
+  const value = String(rules || "").trim();
+  if (!value) return "";
+  if (!value.includes("=")) return value;
+  const map = new Map();
+  for (const pair of value.split(";")) {
+    const part = pair.trim();
+    const eq = part.indexOf("=");
+    if (eq > 0) map.set(part.slice(0, eq).toLowerCase(), part.slice(eq + 1).trim());
+  }
+  const host = map.get("https") || map.get("http");
+  return host ? `http://${host}` : "";
+}
+
+function curlThrough(rules, url, timeoutMs = 15_000) {
+  return new Promise((resolve) => {
+    const args = ["-sS", "--max-time", String(Math.round(timeoutMs / 1000)), "-A", CLAUDE_UA];
+    const proxy = curlProxyUrl(rules);
+    if (proxy) args.push("-x", proxy);
+    args.push(url);
+    execFile("curl.exe", args, { timeout: timeoutMs + 4_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) =>
+      resolve(err ? null : String(stdout || "")),
+    );
+  });
+}
+
+async function egressIp(rules) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const body = await curlThrough(rules, "https://api.ipify.org", 10_000);
+    const ip = String(body || "").trim();
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return ip;
+    await sleep(700);
+  }
+  return null;
+}
+
+/** One egress, checked end to end: address + whether claude.ai gates it. */
+async function probeEgress(candidate, signal) {
+  if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "ECANCEL" });
+  if (candidate.kind === "warp") {
+    const warp = await withTimeout(warpEnsureConnected(), 25_000, "warp-connect", { ok: false });
+    if (!warp || !warp.ok) return { ...candidate, ok: false, ip: null, gated: true, error: "warp offline" };
+  }
+  const started = Date.now();
+  const ip = await egressIp(candidate.rules);
+  if (!ip) return { ...candidate, ok: false, ip: null, gated: true, error: "no egress", ms: Date.now() - started };
+  const page = await curlThrough(candidate.rules, `${CLAUDE_ORIGIN}/login`, 18_000);
+  if (page === null) return { ...candidate, ok: false, ip, gated: true, error: "login unreachable", ms: Date.now() - started };
+  const gated = GATE_RE.test(page);
+  return { ...candidate, ok: !gated, ip, gated, error: gated ? "signup gate" : "", ms: Date.now() - started };
+}
+
+async function readEgressCache() {
+  const cached = await readJson(egressPath(), { at: 0, items: [] });
+  return cached && Array.isArray(cached.items) ? cached : { at: 0, items: [] };
+}
+
+/** Scans every configured egress and persists the verdicts. */
+async function scanEgress(signal, { useCache = false, maxAgeMs = 90_000 } = {}) {
+  const cache = await readEgressCache();
+  if (useCache && Date.now() - (cache.at || 0) < maxAgeMs && cache.items.length) {
+    return cache.items;
+  }
+  const results = [];
+  const seenIps = new Map();
+  for (const candidate of egressCandidates()) {
+    if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "ECANCEL" });
+    try {
+      const row = await probeEgress(candidate, signal);
+      // Two sources that leave from the same address are one attempt, not two.
+      const previous = row.ip ? seenIps.get(row.ip) : null;
+      if (previous) {
+        row.duplicateOf = previous;
+        row.ok = false;
+        row.error = `same egress as ${previous}`;
+      } else if (row.ip) {
+        seenIps.set(row.ip, row.id);
+      }
+      results.push(row);
+      log("[egress] probe", {
+        id: row.id,
+        ip: row.ip,
+        gated: row.gated,
+        dup: row.duplicateOf || "",
+        ms: row.ms,
+        error: row.error,
+      });
+    } catch (err) {
+      if (err?.code === "ECANCEL") throw err;
+      results.push({ ...candidate, ok: false, ip: null, gated: true, error: err?.message || String(err) });
+    }
+  }
+  await writeJson(egressPath(), { at: Date.now(), items: results }).catch(() => {});
+  return results;
+}
+
+/**
+ * Ordered egress plan for a reset: verified-clean first, unverified next, the
+ * known-gated ones last so they are only tried when nothing better is left.
+ */
+async function egressPlan(signal, { attempts = 3, avoid = [], allowBypass = true } = {}) {
+  let scanned = [];
+  try {
+    scanned = await scanEgress(signal, { useCache: true });
+  } catch (err) {
+    if (err?.code === "ECANCEL") throw err;
+    scanned = [];
+  }
+  const byId = new Map(scanned.map((row) => [row.id, row]));
+  const skip = new Set(avoid);
+  const order = (a, b) => {
+    const ra = byId.get(a.id);
+    const rb = byId.get(b.id);
+    const score = (row) => (row ? (row.ok ? 0 : row.ip ? 2 : 3) : 1);
+    return score(ra) - score(rb);
+  };
+  const ordered = egressCandidates()
+    .filter((c) => !skip.has(c.id))
+    .filter((c) => !byId.get(c.id)?.duplicateOf)
+    .sort(order);
+  // A known-gated address is a wasted attempt when a clean one exists.
+  const hasClean = ordered.some((c) => byId.get(c.id)?.ok);
+  const mode = cfg.egressMode || "both";
+  // Turning WARP off is the only way to leave from an address that is not
+  // Cloudflare's, so it is the last resort when nothing scanned is clean.
+  const bypassReady = allowBypass && mode !== "pool" && cfg.rotateOnReset !== false && !skip.has("raw");
+  let plan;
+  if (hasClean) {
+    plan = ordered.filter((c) => !byId.get(c.id)?.gated).slice(0, Math.max(1, attempts));
+  } else if (bypassReady) {
+    // Every scanned address is known-gated: spend the attempt on the one
+    // address that has not been tested yet instead of repeating a refusal.
+    plan = [{ id: "raw", label: "Direct (WARP off)", kind: "raw", rules: "" }];
+  } else {
+    plan = ordered.slice(0, Math.max(1, attempts));
+  }
+  log("[egress] plan", { ids: plan.map((p) => `${p.id}:${byId.get(p.id)?.ok ? "clean" : byId.get(p.id)?.gated ? "gated" : "unknown"}`) });
+  return { plan, scanned, bypassReady };
+}
+
+/** Points a throwaway session at one egress. Returns false for direct. */
+async function applyEgress(ses, candidate) {
+  try {
+    if (candidate && candidate.kind === "raw") {
+      await warpBypassOn();
+      await ses.setProxy({ mode: "direct" });
+      log("[egress] applied", { id: candidate.id, rules: "warp off" });
+      return true;
+    }
+    if (!candidate || candidate.kind === "direct" || !candidate.rules) {
+      await ses.setProxy({ mode: "direct" });
+      return false;
+    }
+    if (candidate.kind === "warp") {
+      const warp = await withTimeout(warpEnsureConnected(), 25_000, "warp-connect", { ok: false });
+      if (!warp || !warp.ok) {
+        await ses.setProxy({ mode: "direct" });
+        return false;
+      }
+    }
+    await ses.setProxy({ proxyRules: candidate.rules });
+    log("[egress] applied", { id: candidate.id, rules: candidate.rules.replace(/\/\/[^@]*@/, "//***@") });
+    return true;
+  } catch (err) {
+    log("[egress] apply failed", { id: candidate?.id, error: err?.message || String(err) });
+    await ses.setProxy({ mode: "direct" }).catch(() => {});
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1459,6 +1775,21 @@ function hostWindow() {
 }
 
 /**
+ * The host app creates its main window around whenReady while the forma core
+ * install finishes on its own schedule (license network check). Wait briefly
+ * so the lock gate attaches to the real window once it exists.
+ */
+async function waitHostWindow(timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  let win = hostWindow();
+  while (!win && Date.now() < deadline) {
+    await sleep(250);
+    win = hostWindow();
+  }
+  return win;
+}
+
+/**
  * Polls the temp mailbox until Claude's message arrives and returns both the
  * code (if the mail has one) and the magic link. Claude's current flow sends a
  * link, not a code, so the link is the primary path.
@@ -1487,7 +1818,7 @@ async function waitForMail(adapter, box, signal, timeoutMs = 150_000) {
   return { code: null, link: null };
 }
 
-async function signInHeadless({ email, mailPromise, codePromise, signal, emit, useWarp = cfg.useWarp }) {
+async function signInHeadless({ email, mailPromise, codePromise, signal, emit, useWarp = cfg.useWarp, egress = null, timeoutSec = 0 }) {
   const host = hostWindow();
   if (!host) throw new Error("no host window for sign-in");
 
@@ -1496,11 +1827,17 @@ async function signInHeadless({ email, mailPromise, codePromise, signal, emit, u
   const part = session.fromPartition(`forma-signin-${crypto.randomUUID()}`, { cache: false });
 
   // Mask the signup origin: only this throwaway session is routed through the
-  // local WARP proxy. A missing or stopped WARP just means a direct connection.
+  // chosen egress. A missing egress just means a direct connection.
   let masked = false;
-  if (useWarp) {
+  let egressId = "direct";
+  if (egress) {
+    masked = await applyEgress(part, egress);
+    egressId = egress.id;
+    log("[signin] egress", { id: egressId, masked });
+  } else if (useWarp) {
     const warp = await withTimeout(warpEnsureConnected(), 25_000, "warp-connect", { ok: false });
     if (warp && warp.ok) masked = await applyWarpProxy(part);
+    if (masked) egressId = "warp";
     log("[signin] warp", { ok: !!(warp && warp.ok), masked });
   }
   const view = new WebContentsView({
@@ -1606,7 +1943,7 @@ async function signInHeadless({ email, mailPromise, codePromise, signal, emit, u
     }
   };
 
-  const totalMs = Math.min(150, Math.max(45, cfg.pollTimeoutSec || 180)) * 1000;
+  const totalMs = Math.min(150, Math.max(45, timeoutSec || cfg.pollTimeoutSec || 180)) * 1000;
   const deadline = Date.now() + totalMs;
   const startedAt = Date.now();
 
@@ -1831,43 +2168,81 @@ async function probeWindowSurvival() {
  * One complete signup: mailbox, page sign-in, validation. Used by both the
  * Reset button and the pool warmer, so there is a single code path.
  */
-async function createClaudeAccount({ signal, emit = () => {}, provider = null } = {}) {
+async function createClaudeAccount({ signal, emit = () => {}, provider = null, allowBypass = true } = {}) {
   const t0 = Date.now();
 
-  // Two attempts at most: first the masked (WARP) route, then a direct one. A
-  // Cloudflare egress is sometimes refused for signups, and a refusal must never
-  // cost the user a reset.
-  const attempts = cfg.useWarp ? [true, false] : [false];
+  // Every attempt gets its own egress, ordered by the live scan: a verified
+  // clean address first, unverified next, known-gated last. A refusal on one
+  // address must never cost the user a reset, so the plan is walked in full.
+  const attempts = Math.max(1, Math.min(6, Number(cfg.signupAttempts) || 3));
+  const { plan, bypassReady } = await egressPlan(signal, { attempts, allowBypass });
+  // A reset should leave from a different address than the last one. Rotating
+  // WARP first is cheap and gives the plan a fresh egress before any mailbox.
+  if (cfg.rotateOnReset && plan.some((p) => p.kind === "warp") && !plan.some((p) => p.kind === "raw")) {
+    await withTimeout(warpRotate(), 45_000, "warp-rotate", { ok: false }).catch(() => {});
+  }
   let box = null;
   let sessionKey = null;
   let lastErr = null;
+  let gateSeen = 0;
 
-  for (const warp of attempts) {
-    if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "ECANCEL" });
-    box = await createMailbox(signal, provider ? { force: provider } : {});
-    log("[create] mailbox", {
-      address: box.address,
-      provider: box.provider,
-      ms: Date.now() - t0,
-      warp,
-    });
+  try {
+    const queue = [...plan];
+    let triedRaw = queue.some((c) => c.kind === "raw");
+    for (let qi = 0; qi < queue.length; qi += 1) {
+      const candidate = queue[qi];
+      if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "ECANCEL" });
+      box = await createMailbox(signal, provider ? { force: provider } : {});
+      log("[create] mailbox", {
+        address: box.address,
+        provider: box.provider,
+        ms: Date.now() - t0,
+        egress: candidate.id,
+      });
 
-    const adapter = adapterFor(box.provider);
-    const mailPromise = waitForMail(adapter, box, signal);
+      const adapter = adapterFor(box.provider);
+      const mailPromise = waitForMail(adapter, box, signal);
 
-    emit({ pct: 30, note: "signup" });
-    try {
-      sessionKey = await signInHeadless({ email: box.address, mailPromise, signal, emit, useWarp: warp });
-      if (sessionKey) break;
-      lastErr = new Error("sign-in produced no session");
-    } catch (err) {
-      lastErr = err;
-      log("[create] signin failed", { warp, error: err?.message || String(err) });
-      if (err?.code === "ECANCEL" || signal?.aborted) throw err;
+      emit({ pct: 30, note: "signup" });
+      try {
+        sessionKey = await signInHeadless({
+          email: box.address,
+          mailPromise,
+          signal,
+          emit,
+          egress: candidate,
+          useWarp: candidate.kind === "warp",
+          // The ISP exit sits behind a Cloudflare challenge: give it a short
+          // leash so a stuck challenge cannot stall the whole reset.
+          timeoutSec: candidate.kind === "raw" ? 60 : 0,
+        });
+        if (sessionKey) break;
+        lastErr = new Error("sign-in produced no session");
+      } catch (err) {
+        lastErr = err;
+        if (err?.code === "EGATE") gateSeen += 1;
+        log("[create] signin failed", { egress: candidate.id, error: err?.message || String(err) });
+        if (err?.code === "ECANCEL" || signal?.aborted) throw err;
+        // The page can look clean while the signup POST is still refused.
+        // A gate on a Cloudflare address escalates to the ISP exit once.
+        if (err?.code === "EGATE" && bypassReady && !triedRaw) {
+          triedRaw = true;
+          queue.push({ id: "raw", label: "Direct (WARP off)", kind: "raw", rules: "" });
+        }
+      }
     }
+  } finally {
+    // Never leave the machine on the ISP address, whatever happened.
+    if (bypass.active) await warpBypassOff().catch(() => {});
   }
 
-  if (!sessionKey) throw lastErr || new Error("sign-in produced no session");
+  if (!sessionKey) {
+    // Every egress refused: report the gate, not a transport error.
+    if (lastErr && gateSeen > 0) {
+      throw Object.assign(new Error("every egress is gated for new signups"), { code: "EGATE" });
+    }
+    throw lastErr || new Error("sign-in produced no session");
+  }
   log("[create] session", { via: "ok", ms: Date.now() - t0 });
 
   const info = await claudeAccountInfo(sessionKey);
@@ -2283,7 +2658,261 @@ async function runSelfTest() {
         push("tools", { ok: false, tools: toolsCount, error: String(e?.message || e) });
       }
 
-      report.ok = !!result.ok && toolsOk;
+      let brainOk = false;
+      let brainSourcesOk = false;
+      let storeTombstoneOk = false;
+      let fullModeOk = false;
+      let summaryLogOk = false;
+      let uiOk = false;
+      try {
+        const a = getAgent();
+        const b = getBrain();
+        if (!a || !b) throw new Error("brain or agent unavailable");
+        const wRes = await a.executeToolBatch(null, {
+          chatId: "selftest-brain",
+          tools: [
+            {
+              id: "b1",
+              name: "brain_write",
+              arguments: {
+                nodes: [{ id: "concept_forma_core", label: "Claude Forma", type: "concept", description: "Local tool host and OptiGehirn runtime.", tags: ["forma"] }],
+                edges: [],
+                markUnread: false,
+              },
+            },
+            { id: "b2", name: "brain_search", arguments: { query: "Claude Forma" } },
+            { id: "b3", name: "brain_read", arguments: { id: "concept_forma_core" } },
+          ],
+        });
+        const chatTestUuid = "11111111-2222-4333-8444-555555555555";
+        b.indexChatMeta({
+          chatId: chatTestUuid,
+          title: "Selftest Graph Chat",
+          snippet: "Preview snippet for selftest chat node.",
+          messageCount: 4,
+        });
+        const chatRead = b.readNode("chat_" + chatTestUuid);
+        const delChatRes = b.deleteChatNodes([chatTestUuid]);
+        const afterDelRead = b.readNode("chat_" + chatTestUuid);
+        const sBlob = JSON.stringify(wRes);
+        brainOk = !!(
+          wRes?.ok &&
+          sBlob.includes("concept_forma_core") &&
+          fs.existsSync(b.filePath) &&
+          chatRead?.ok &&
+          chatRead.node?.description &&
+          chatRead.node.description.includes("Preview snippet") &&
+          delChatRes?.ok &&
+          delChatRes.removedCount >= 1 &&
+          !afterDelRead?.ok
+        );
+        push("brain", {
+          ok: brainOk,
+          file: b.filePath,
+          chatNodeDescLen: chatRead?.node?.description?.length || 0,
+          deletedChatNode: !afterDelRead?.ok,
+          stats: b.getState().stats,
+        });
+      } catch (e) {
+        push("brain", { ok: false, error: String(e?.message || e) });
+      }
+
+      try {
+        const b = getBrain();
+        if (!b) throw new Error("brain unavailable");
+        const tmpVault = path.join(rootDir, ".selftest-vault-" + Date.now());
+        fs.mkdirSync(path.join(tmpVault, "Notes"), { recursive: true });
+        fs.writeFileSync(
+          path.join(tmpVault, "Welcome.md"),
+          "---\ntags: [selftest, vault]\n---\n# Welcome\n\nSee [[Notes/Forma]] and [[Ideas]].\n",
+        );
+        fs.writeFileSync(path.join(tmpVault, "Notes", "Forma.md"), "# Forma\n\nLocal bridge note for the selftest.\n");
+        fs.writeFileSync(path.join(tmpVault, "Ideas.md"), "# Ideas\n\n- Readable brain UI\n");
+        const added = await b.addSource(tmpVault, "Selftest Vault");
+        const hits = b.search("bridge note");
+        const found = (hits.nodes || []).find((n) => n.label === "Notes/Forma");
+        const read = found ? b.readNode(found.id) : null;
+        const srcId = added.source && added.source.id;
+        const links = (added.edges || []).filter((e) => e.relation === "mentions").length;
+        const removed = srcId ? b.removeSource(srcId) : null;
+        brainSourcesOk = !!(
+          added.ok &&
+          added.sources &&
+          added.sources.some((s) => s.id === srcId && s.nodeCount === 3) &&
+          found &&
+          read &&
+          read.ok &&
+          /Local bridge note/.test(read.node.description) &&
+          links >= 2 &&
+          removed &&
+          removed.ok &&
+          !b.getSources().some((s) => s.id === srcId)
+        );
+        push("brain-sources", {
+          ok: brainSourcesOk,
+          files: added.files,
+          nodesCreated: added.nodesCreated,
+          links,
+          searchHit: !!found,
+          sourceCount: b.getSources().length,
+        });
+        fs.rmSync(tmpVault, { recursive: true, force: true });
+      } catch (e) {
+        push("brain-sources", { ok: false, error: String(e?.message || e) });
+      }
+
+      try {
+        const { createChatStore } = require("./forma-chat-store.cjs");
+        const tmpRoot = path.join(rootDir, ".selftest-store-" + Date.now());
+        fs.mkdirSync(path.join(tmpRoot, "archive"), { recursive: true });
+        const delUuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        const keepUuid = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+        fs.writeFileSync(
+          path.join(tmpRoot, "archive", "legacy.json"),
+          JSON.stringify({
+            email: "test@example.com",
+            capturedAt: nowIso(),
+            conversations: [
+              { uuid: delUuid, name: "Should Stay Deleted", updatedAt: nowIso(), messages: [{ role: "user", text: "hi" }] },
+              { uuid: keepUuid, name: "Should Remain", updatedAt: nowIso(), messages: [{ role: "user", text: "hello" }] },
+            ],
+          }),
+        );
+        const tmpStore = createChatStore({ rootDir: tmpRoot, log: () => {} });
+        const beforeList = await tmpStore.listForSidebar();
+        await tmpStore.remove(delUuid);
+        const tmpStore2 = createChatStore({ rootDir: tmpRoot, log: () => {} });
+        const afterList = await tmpStore2.listForSidebar();
+        const migratedRenamed = fs.existsSync(path.join(tmpRoot, "archive", "legacy.json.migrated"));
+        const tombExists = fs.existsSync(path.join(tmpRoot, "archive", "deleted.json"));
+        const deletedGone = !afterList.some((c) => String(c.uuid).toLowerCase() === delUuid);
+        const keptPresent = afterList.some((c) => String(c.uuid).toLowerCase() === keepUuid);
+        storeTombstoneOk = !!(beforeList.length === 2 && tombExists && migratedRenamed && deletedGone && keptPresent);
+        push("store-tombstone", { ok: storeTombstoneOk, before: beforeList.length, after: afterList.length, tombExists, migratedRenamed, deletedGone, keptPresent });
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      } catch (e) {
+        push("store-tombstone", { ok: false, error: String(e?.message || e) });
+      }
+
+      try {
+        const a = getAgent();
+        const hdr = a ? await a.buildPromptHeader() : "";
+        const st = a ? a.getState() : null;
+        fullModeOk = !!(
+          st &&
+          (st.mode !== "full" || (hdr.includes("PERMISSION MODE: FULL ACCESS (GRANTED)") && hdr.includes("Mode: Full access")))
+        );
+        push("full-mode", { ok: fullModeOk, mode: st?.mode || null, hasOverride: hdr.includes("PERMISSION MODE: FULL ACCESS (GRANTED)") });
+      } catch (e) {
+        push("full-mode", { ok: false, error: String(e?.message || e) });
+      }
+
+      try {
+        const a = getAgent();
+        if (!a) throw new Error("agent unavailable");
+        const prevCadence = a.getState().summaryEveryN || 5;
+        const sumChat = "selftest-summary-" + Date.now();
+        a.setConfig({ summaryEveryN: 5 });
+        const b1 = await a.executeToolBatch(null, {
+          chatId: sumChat,
+          tools: [
+            { id: "sl1", name: "run_command", arguments: { command: "echo s1", purpose: "step 1" } },
+            { id: "sl2", name: "run_command", arguments: { command: "echo s2", purpose: "step 2" } },
+            { id: "sl3", name: "run_command", arguments: { command: "echo s3", purpose: "step 3" } },
+          ],
+        });
+        const b2 = await a.executeToolBatch(null, {
+          chatId: sumChat,
+          tools: [
+            { id: "sl4", name: "run_command", arguments: { command: "echo s4", purpose: "step 4" } },
+            { id: "sl5", name: "run_command", arguments: { command: "echo s5", purpose: "step 5" } },
+          ],
+        });
+        a.setConfig({ summaryEveryN: 10 });
+        const tenState = a.getState();
+        const stAfter = a.getState();
+        a.setConfig({ summaryEveryN: prevCadence });
+        const logExists = fs.existsSync(stAfter.summaryLogPath);
+        const jsonlExists = fs.existsSync(stAfter.summaryJsonlPath);
+        const logTxt = logExists ? fs.readFileSync(stAfter.summaryLogPath, "utf8") : "";
+        const jsonlTxt = jsonlExists ? fs.readFileSync(stAfter.summaryJsonlPath, "utf8") : "";
+        summaryLogOk = !!(
+          b1?.ok &&
+          b1.summaryEveryN === 5 &&
+          !b1.hitMilestone &&
+          b2?.ok &&
+          !b2.hitMilestone &&
+          !b2.pauseForReflection &&
+          !b2.nextPrompt.includes("CHECKPOINT_PAUSE") &&
+          b2.nextPrompt.includes("Batch complete") &&
+          !b2.nextPrompt.includes("[CONTINUE_WORK]") &&
+          tenState.summaryEveryN === 10 &&
+          b2.batchSummary &&
+          b2.batchSummary.count === 5 &&
+          logExists &&
+          jsonlExists &&
+          logTxt.includes(b2.batchSummary.headline) &&
+          jsonlTxt.includes(b2.batchSummary.id)
+        );
+        push("summary-log", {
+          ok: summaryLogOk,
+          cadenceTested: 5,
+          cadenceTenSupported: tenState.summaryEveryN === 10,
+          continuousExecution: !b2?.pauseForReflection && !b2?.nextPrompt?.includes?.("CHECKPOINT_PAUSE"),
+          pauseForReflection: !!b2?.pauseForReflection,
+          restoredCadence: prevCadence,
+          summaryId: b2?.batchSummary?.id || null,
+          headline: b2?.batchSummary?.headline || null,
+          logExists,
+          jsonlExists,
+        });
+      } catch (e) {
+        push("summary-log", { ok: false, error: String(e?.message || e) });
+      }
+
+      try {
+        const wc = claudeWebContents();
+        if (wc) {
+          const uiRes = await withTimeout(
+            wc.executeJavaScript(
+              `(() => ({
+                hasRoot: !!document.getElementById("fr-root"),
+                hasStripGraph: !!document.getElementById("fr-graph-strip-btn"),
+                hasGraphOverlay: !!document.getElementById("fr-graph-overlay"),
+                hasSidebarGraph: !!document.getElementById("fr-sidebar-graph-btn"),
+                hasGraphCanvas: !!document.getElementById("fr-graph-canvas"),
+                hasGraphOutline: !!document.getElementById("fr-graph-outline"),
+                hasGraphSources: !!document.getElementById("fr-graph-sources"),
+                hasSkillCreator: !!document.getElementById("fr-skill-name"),
+                hasSummaryCadence: !!document.getElementById("fr-summary-cadence"),
+                hasSummaryHistory: !!document.getElementById("fr-summary-history")
+              }))()`,
+              true,
+            ),
+            8000,
+            "ui-check",
+            null,
+          );
+          uiOk = !!(
+            uiRes &&
+            uiRes.hasRoot &&
+            !uiRes.hasStripGraph &&
+            uiRes.hasGraphOverlay &&
+            uiRes.hasSidebarGraph &&
+            uiRes.hasGraphCanvas &&
+            uiRes.hasGraphOutline &&
+            uiRes.hasGraphSources &&
+            uiRes.hasSkillCreator &&
+            uiRes.hasSummaryCadence &&
+            uiRes.hasSummaryHistory
+          );
+          push("ui", { ok: uiOk, ...(uiRes || {}) });
+        }
+      } catch (e) {
+        push("ui", { ok: false, error: String(e?.message || e) });
+      }
+
+      report.ok = !!result.ok && toolsOk && brainOk && brainSourcesOk && storeTombstoneOk && fullModeOk && summaryLogOk && uiOk;
       return;
     }
 
@@ -2363,6 +2992,205 @@ async function runSelfTest() {
       }));
       push("chat", res || { ok: false });
       report.ok = !!(res && res.ok);
+      return;
+    }
+
+    if (wanted === "ui") {
+      // Drives the real composer so the injected tool rows exist, then samples
+      // the live DOM and captures frames. This is the only honest way to see
+      // the transcript UI: rows are ephemeral and never survive a reload.
+      const out = { ok: false, frames: [], typed: null, sent: null };
+      const metricsJs = `(() => {
+        const rows = Array.prototype.slice.call(document.querySelectorAll('.forma-exec-row'));
+        const head = document.querySelector('.forma-exec-head');
+        const slot = document.querySelector('.forma-msg-slot');
+        const slots = Array.prototype.slice.call(document.querySelectorAll('.forma-msg-slot'));
+        const info = rows.slice(-30).map(function (r) {
+          const b = r.getBoundingClientRect();
+          const lbl = r.querySelector('.forma-row-label');
+          const meta = r.querySelector('.forma-row-meta');
+          const own = r.closest('.forma-msg-slot');
+          return {
+            name: r.dataset.name, state: r.dataset.state,
+            h: Math.round(b.height), top: Math.round(b.top),
+            slot: own ? slots.indexOf(own) : -1,
+            expanded: r.classList.contains('is-expanded'),
+            label: lbl ? lbl.textContent : '', meta: meta ? meta.textContent : ''
+          };
+        });
+        const slotTops = slots.map(function (s) {
+          const b = s.getBoundingClientRect();
+          return { top: Math.round(b.top), h: Math.round(b.height), rows: s.querySelectorAll('.forma-exec-row').length };
+        });
+        return {
+          href: location.href,
+          rowCount: rows.length,
+          running: rows.filter(function (r) { return r.dataset.state === 'running'; }).length,
+          rows: info,
+          headDisplay: head ? getComputedStyle(head).display : null,
+          slotKids: slot ? slot.children.length : 0,
+          slotCount: document.querySelectorAll('.forma-msg-slot').length,
+          slotMount: slot ? (slot.dataset.mount || '') : '',
+          slotParent: slot && slot.parentElement ? String(slot.parentElement.className).slice(0, 80) : '',
+          slotTotal: slots.length,
+          slotTops: slotTops,
+          chain: (function () {
+            const out = []; let n = slot;
+            for (let i = 0; i < 8 && n; i += 1) {
+              out.push({ tag: n.tagName, cls: String(n.className || '').slice(0, 70), tid: n.getAttribute('data-testid') || '', kids: n.children.length });
+              n = n.parentElement;
+            }
+            return out;
+          })(),
+          sibs: slot && slot.parentElement ? Array.prototype.map.call(slot.parentElement.children, function (c, i) {
+            return { i: i, tag: c.tagName, cls: String(c.className || '').slice(0, 54), tid: c.getAttribute('data-testid') || '', len: (c.innerText || '').length, isSlot: c === slot };
+          }) : [],
+          streaming: !!document.querySelector('[data-is-streaming="true"]'),
+          textLen: (document.body.innerText || '').length
+        };
+      })()`;
+      const sample = async () => {
+        try {
+          return await withTimeout(wc.executeJavaScript(metricsJs, true), 15_000, "ui-metrics", null);
+        } catch (e) {
+          return { error: String(e?.message || e) };
+        }
+      };
+      const wc = claudeWebContents();
+      try {
+        if (!wc) throw new Error("no claude view");
+        await wc.loadURL("https://claude.ai/new").catch(() => {});
+        await sleep(7000);
+        try {
+          for (const w of BrowserWindow.getAllWindows()) {
+            if (w.isDestroyed()) continue;
+            if (w.isMinimized()) w.restore();
+            if (!w.isVisible()) w.show();
+          }
+        } catch {}
+        await sleep(1500);
+
+        out.typed = await wc.executeJavaScript(
+          `(() => {
+             const eds = Array.prototype.slice.call(document.querySelectorAll('div[contenteditable="true"], textarea'))
+               .filter(function (e) { const r = e.getBoundingClientRect(); return r.width > 20 && r.height > 10; });
+             const ed = eds[eds.length - 1];
+             if (!ed) return { ok: false, why: "no composer", n: eds.length };
+             ed.focus();
+             const text = "Pruefe die drei groessten Dateien in C:/Users/furaa/Downloads und nenne ihre Groesse in MB. Nutze deine Tools, nicht dein Wissen.";
+             if (ed.tagName === "TEXTAREA") {
+               ed.value = text;
+               ed.dispatchEvent(new Event("input", { bubbles: true }));
+             } else {
+               document.execCommand("insertText", false, text);
+             }
+             return { ok: true, tag: ed.tagName, len: (ed.innerText || ed.value || "").length };
+           })()`,
+          true,
+        );
+        await sleep(900);
+        out.sent = await wc.executeJavaScript(
+          `(() => {
+             const btns = Array.prototype.slice.call(document.querySelectorAll('button'))
+               .filter(function (b) { const r = b.getBoundingClientRect(); return r.width > 8 && r.height > 8 && !b.disabled; });
+             const label = function (b) { return (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (b.textContent || ''); };
+             const pick = btns.find(function (b) { return /send|senden|submit/i.test(label(b)); });
+             if (!pick) return { ok: false, n: btns.length, labels: btns.slice(0, 12).map(function (b) { return (b.getAttribute('aria-label') || b.textContent || '').slice(0, 24); }) };
+             pick.click();
+             return { ok: true, label: label(pick).slice(0, 40) };
+           })()`,
+          true,
+        );
+        out.first = await sample();
+        const started = Date.now();
+        let shotMid = false;
+        let idlePolls = 0;
+        while (Date.now() - started < 150_000) {
+          await sleep(4000);
+          const m = await sample();
+          out.frames.push({ t: Math.round((Date.now() - started) / 1000), rows: m && m.rowCount, running: m && m.running, streaming: m && m.streaming });
+          if (!shotMid && m && m.rowCount > 0 && Date.now() - started > 6000) {
+            shotMid = true;
+            try {
+              const img = await withTimeout(wc.capturePage(), 20_000, "ui-shot-mid", null);
+              if (img && !img.isEmpty()) {
+                out.midShot = path.join(rootDir, "ui-run.png");
+                fs.writeFileSync(out.midShot, img.toPNG());
+              }
+            } catch (e) {
+              out.midShotError = String(e?.message || e);
+            }
+          }
+          if (m && m.rowCount > 0 && m.running === 0 && !m.streaming) idlePolls += 1;
+          else idlePolls = 0;
+          if (idlePolls >= 2) break;
+        }
+        out.last = await sample();
+        try {
+          const img = await withTimeout(wc.capturePage(), 20_000, "ui-shot-end", null);
+          if (img && !img.isEmpty()) {
+            out.endShot = path.join(rootDir, "ui-final.png");
+            fs.writeFileSync(out.endShot, img.toPNG());
+          }
+        } catch (e) {
+          out.endShotError = String(e?.message || e);
+        }
+        out.ok = !!(out.last && out.last.rowCount > 0);
+      } catch (e) {
+        out.error = String(e?.message || e);
+      }
+      push("ui", out);
+      report.ok = !!out.ok;
+      return;
+    }
+
+    if (wanted === "dom") {
+      // Structure probe: newest conversation, last assistant message subtree.
+      const out = { ok: false };
+      try {
+        const key = await currentSessionKey();
+        const orgs = await claudeApiGet("/api/organizations", key);
+        const list = Array.isArray(orgs?.json) ? orgs.json : [];
+        const org = list.find((o) => Array.isArray(o.capabilities) && o.capabilities.includes("chat")) || list[0];
+        const live = await claudeApiGet(`/api/organizations/${org.uuid}/chat_conversations_v2?limit=5&offset=0`, key);
+        const arr = Array.isArray(live?.json) ? live.json : live?.json?.data || [];
+        const target = arr[0];
+        const wc = claudeWebContents();
+        await wc.loadURL(`https://claude.ai/chat/${target.uuid}`).catch(() => {});
+        await sleep(8000);
+        out.dom = await withTimeout(
+          wc.executeJavaScript(
+            `(() => {
+               const all = Array.prototype.slice.call(document.querySelectorAll('[data-testid="assistant-message"]'));
+               const last = all[all.length - 1];
+               if (!last) return { found: 0 };
+               const walk = function (n, depth) {
+                 const o = {
+                   tag: n.tagName,
+                   cls: String(n.className || '').slice(0, 60),
+                   tid: n.getAttribute('data-testid') || '',
+                   len: (n.innerText || '').length,
+                   kids: []
+                 };
+                 if (depth > 0) {
+                   Array.prototype.forEach.call(n.children, function (c) { o.kids.push(walk(c, depth - 1)); });
+                 }
+                 return o;
+               };
+               return { found: all.length, tree: walk(last, 3) };
+             })()`,
+            true,
+          ),
+          20_000,
+          "dom-probe",
+          null,
+        );
+        out.ok = !!(out.dom && out.dom.found);
+      } catch (e) {
+        out.error = String(e?.message || e);
+      }
+      push("dom", out);
+      report.ok = !!out.ok;
       return;
     }
 
@@ -2454,6 +3282,85 @@ async function runSelfTest() {
         out.error = String(e?.message || e);
       }
       push("visible", out);
+      report.ok = !!out.ok;
+      return;
+    }
+
+    if (wanted === "shot") {
+      // Read-only UI proof: open the newest conversation, wait for paint, then
+      // capture the window plus geometry of the injected tool rows.
+      const out = { ok: false };
+      try {
+        const key = await currentSessionKey();
+        if (!key) throw new Error("no live session cookie");
+        const orgs = await claudeApiGet("/api/organizations", key);
+        const list = Array.isArray(orgs?.json) ? orgs.json : [];
+        const org = list.find((o) => Array.isArray(o.capabilities) && o.capabilities.includes("chat")) || list[0];
+        if (!org) throw new Error("no org");
+        const live = await claudeApiGet(
+          `/api/organizations/${org.uuid}/chat_conversations_v2?limit=20&offset=0`,
+          key,
+        );
+        const arr = Array.isArray(live?.json) ? live.json : live?.json?.data || [];
+        const target = arr.find((c) => String(c?.name || "").toLowerCase().includes("forma selftest")) || arr[0];
+        if (!target?.uuid) throw new Error("no conversation");
+        out.chat = { uuid: target.uuid, name: target.name };
+
+        const wc = claudeWebContents();
+        if (!wc) throw new Error("no claude view");
+        await wc.loadURL(`https://claude.ai/chat/${target.uuid}`).catch(() => {});
+        await sleep(9000);
+
+        out.dom = await withTimeout(
+          wc.executeJavaScript(
+            `(() => {
+               const rows = Array.prototype.slice.call(document.querySelectorAll('.forma-exec-row'));
+               const head = document.querySelector('.forma-exec-head');
+               const slot = document.querySelector('.forma-msg-slot');
+               const info = rows.slice(0, 40).map(function (r) {
+                 const b = r.getBoundingClientRect();
+                 const lbl = r.querySelector('.forma-row-label');
+                 const meta = r.querySelector('.forma-row-meta');
+                 const ico = r.querySelector('.forma-row-ico');
+                 return {
+                   name: r.dataset.name, state: r.dataset.state,
+                   h: Math.round(b.height), top: Math.round(b.top),
+                   label: lbl ? lbl.textContent : '', meta: meta ? meta.textContent : '',
+                   icon: ico ? (ico.dataset.mode || 'svg') : '',
+                   head: !!r.querySelector('.forma-shell-card, .forma-code-card'),
+                 };
+               });
+               return {
+                 href: location.href,
+                 rowCount: rows.length,
+                 rows: info,
+                 headDisplay: head ? getComputedStyle(head).display : null,
+                 slotKids: slot ? slot.children.length : 0,
+                 slotParent: slot && slot.parentElement ? slot.parentElement.className : '',
+                 text: (document.body.innerText || '').slice(0, 600),
+               };
+             })()`,
+            true,
+          ),
+          20_000,
+          "shot-dom",
+          null,
+        );
+
+        try {
+          const img = await withTimeout(wc.capturePage(), 20_000, "shot", null);
+          if (img && !img.isEmpty()) {
+            out.shot = path.join(rootDir, "ui-shot.png");
+            fs.writeFileSync(out.shot, img.toPNG());
+          }
+        } catch (e) {
+          out.shotError = String(e?.message || e);
+        }
+        out.ok = !!(out.dom && out.dom.rowCount > 0);
+      } catch (e) {
+        out.error = String(e?.message || e);
+      }
+      push("shot", out);
       report.ok = !!out.ok;
       return;
     }
@@ -2646,7 +3553,22 @@ async function injectSession(sessionKey) {
 async function currentSessionKey() {
   const ses = claudeSession();
   const list = await ses.cookies.get({ url: CLAUDE_ORIGIN, name: "sessionKey" });
-  return list?.[0]?.value || null;
+  const live = list?.[0]?.value || null;
+  if (live) return live;
+  // A hard quit can drop the cookie even though the account is still saved.
+  // Put the last used account back instead of showing "signed out".
+  const accounts = await readAccounts().catch(() => []);
+  const saved =
+    accounts.find((a) => a && a.sessionKey && a.email && a.email === cfg.currentEmail) ||
+    accounts.find((a) => a && a.sessionKey && a.email);
+  if (!saved) return null;
+  try {
+    await injectSession(saved.sessionKey);
+  } catch {
+    return null;
+  }
+  log("[session] restored", { name: saved.name || "", email: saved.email });
+  return saved.sessionKey;
 }
 
 async function clearClaudeStorage() {
@@ -2926,6 +3848,75 @@ async function appendAccount(account) {
   await writeJson(accountsPath(), list.slice(0, 200));
 }
 
+async function updateAccount(email, patch) {
+  const list = await readAccounts();
+  const idx = list.findIndex((a) => a && a.email === email);
+  if (idx < 0) return null;
+  list[idx] = { ...list[idx], ...patch };
+  await writeJson(accountsPath(), list);
+  return list[idx];
+}
+
+/**
+ * Accounts whose stored session still authenticates, newest-unused first.
+ * This is the rotation source that keeps the button alive while the provider
+ * refuses new signups: the session cookie is the credential, no password needed.
+ */
+async function vaultCandidates({ excludeEmail = "", cooldownMin = 0 } = {}) {
+  const list = await readAccounts();
+  const cutoff = cooldownMin > 0 ? Date.now() - cooldownMin * 60_000 : 0;
+  return list
+    .filter((a) => a && a.sessionKey && a.email && a.email !== excludeEmail)
+    .filter((a) => !cutoff || !a.lastUsedAt || Date.parse(a.lastUsedAt) < cutoff)
+    .sort((a, b) => {
+      const au = Date.parse(a.lastUsedAt || a.createdAt || 0) || 0;
+      const bu = Date.parse(b.lastUsedAt || b.createdAt || 0) || 0;
+      return au - bu;
+    });
+}
+
+/** Probes one stored session against claude.ai. Never logs the key. */
+async function probeVaultAccount(account, signal) {
+  if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "ECANCEL" });
+  const info = await withTimeout(claudeAccountInfo(account.sessionKey), 20_000, "vault-probe", { ok: false });
+  if (!info || !info.ok) return { account, ok: false, status: info?.status || 0 };
+  const org = (info.orgs || [])[0] || {};
+  return {
+    account: {
+      ...account,
+      orgId: org.uuid || org.id || account.orgId || "",
+      orgName: org.name || account.orgName || "",
+      valid: true,
+    },
+    ok: true,
+    status: 200,
+  };
+}
+
+/**
+ * Finds the best still-valid account in the local vault and returns it ready to
+ * inject. Used when a fresh signup is gated, and by the Accounts tab.
+ */
+async function reviveFromVault({ signal, emit = () => {}, excludeEmail = cfg.currentEmail, limit = 6 } = {}) {
+  const candidates = (await vaultCandidates({ excludeEmail, cooldownMin: Number(cfg.accountCooldownMin) || 0 })).slice(0, limit);
+  if (!candidates.length) return null;
+  let index = 0;
+  for (const candidate of candidates) {
+    index += 1;
+    if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "ECANCEL" });
+    emit({ pct: 30 + index, note: `vault ${index}/${candidates.length}` });
+    const probe = await probeVaultAccount(candidate, signal).catch(() => ({ ok: false }));
+    log("[vault] probe", { name: candidate.name, ok: probe.ok, status: probe.status });
+    if (!probe.ok) {
+      await updateAccount(candidate.email, { valid: false, lastCheckedAt: nowIso() }).catch(() => {});
+      continue;
+    }
+    await updateAccount(candidate.email, { valid: true, lastCheckedAt: nowIso(), lastUsedAt: nowIso() }).catch(() => {});
+    return probe.account;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // events
 // ---------------------------------------------------------------------------
@@ -2961,7 +3952,7 @@ async function autoCaptureTick() {
     // session). Capture the previous session the moment its key changes, or
     // those chats become unreachable.
     const liveKey = await currentSessionKey().catch(() => null);
-    if (liveKey && lastAutoKey && liveKey !== lastAutoKey) {
+    if (liveKey && lastAutoKey && liveKey !== lastAutoKey && !getStore()) {
       try {
         const prevEmail = (await accountEmail(lastAutoKey)) || cfg.currentEmail;
         const prev = await archiveAccount({ sessionKey: lastAutoKey, email: prevEmail, emit: () => {} });
@@ -3017,7 +4008,7 @@ function startAutoCapture() {
 
 async function runReset(opts = {}) {
   if (running) throw new Error("a reset is already running");
-  if (forma && !forma.features().includes("reset")) {
+  if (!forma || !forma.features().includes("reset")) {
     throw new Error("Forma Claude access is not active");
   }
   const forceIncomplete = Boolean(opts && opts.forceIncomplete);
@@ -3075,41 +4066,64 @@ async function runReset(opts = {}) {
     pct(12, "signup", `Archived ${archived} conversations. Creating fresh account…`);
 
     let account = null;
+    let viaVault = false;
+    // A saved account is faster and safer than a bypass attempt, so the ISP
+    // exit is only unlocked when the vault has nothing usable left.
+    const vaultReady = cfg.vaultRotation
+      ? (await vaultCandidates({ cooldownMin: cfg.vaultCooldownMin || 0 }).catch(() => [])).length > 0
+      : false;
     const pool = await readPool();
     if (pool.length) {
       account = pool.shift();
       await writePool(pool);
-      pct(30, "pool-hit", "Using pre-warmed account…");
+      pct(30, "pool-hit", "Using pre-warmed account.");
     } else {
-      // The signup runs in its own throwaway session, so the current login is
-      // never touched until a new account is ready to take over.
-      try {
-        account = await createClaudeAccount({ signal, emit: (e) => emit({ runId: id, ...e }) });
-      } catch (err) {
-        // A provider-side signup gate is not a failure of this machine. Stop
-        // cleanly: the archive above is complete, the current session is
-        // untouched, and the user is told exactly what happened.
-        if (err && err.code === "EGATE") {
-          log("[reset] signup gated", { captured: archived });
-          emit({
-            runId: id,
-            pct: 0,
-            phase: "gated",
-            message:
-              "Claude is not accepting new signups right now. Your current account stays signed in and every chat is already archived. Try again later.",
-            gated: true,
-          });
-          return {
-            ok: false,
-            gated: true,
-            keptSession: true,
-            archived,
-            reason: "signup gate active",
-          };
+      // A provider-side signup gate is not a failure of this machine. Check the
+      // egress scan first: when every address is gated, go straight to the vault
+      // instead of burning mailboxes on a page that will refuse them.
+      if (cfg.vaultRotation) {
+        const { scanned, bypassReady } = await egressPlan(signal, { attempts: 1, allowBypass: !vaultReady }).catch(() => ({ scanned: [] }));
+        // Straight to the vault only when there is no untested exit left.
+        if (scanned.length && !scanned.some((row) => row.ok) && !bypassReady) {
+          pct(20, "vault", "Signup gated. Rotating a saved account.");
+          account = await reviveFromVault({ signal, emit: (e) => emit({ runId: id, ...e }) });
+          viaVault = Boolean(account);
         }
-        throw err;
       }
-      await appendAccount(account);
+      if (!account) {
+        try {
+          account = await createClaudeAccount({ signal, emit: (e) => emit({ runId: id, ...e }), allowBypass: !vaultReady });
+        } catch (err) {
+          if (err && err.code === "EGATE" && cfg.vaultRotation) {
+            log("[reset] signup gated; trying vault", { captured: archived });
+            pct(22, "vault", "Signup gated. Rotating a saved account.");
+            account = await reviveFromVault({ signal, emit: (e) => emit({ runId: id, ...e }) });
+            viaVault = Boolean(account);
+          }
+          if (!account && err && err.code === "EGATE") {
+            // The archive is complete, the current session is untouched, and the
+            // reason is returned as state instead of a thrown IPC error.
+            log("[reset] signup gated, vault empty", { captured: archived });
+            emit({
+              runId: id,
+              pct: 0,
+              phase: "gated",
+              message:
+                "Claude is not accepting new signups and no saved account is usable right now. Your current account stays signed in and every chat is archived.",
+              gated: true,
+            });
+            return {
+              ok: false,
+              gated: true,
+              keptSession: true,
+              archived,
+              reason: "signup gate active",
+            };
+          }
+          if (!account) throw err;
+        }
+        if (!viaVault && account) await appendAccount({ ...account, lastUsedAt: nowIso() });
+      }
     }
 
     pct(97, "switch", "Switching session…");
@@ -3152,6 +4166,46 @@ async function createPoolEntry() {
 // ---------------------------------------------------------------------------
 // IPC
 // ---------------------------------------------------------------------------
+
+// The fetch hook injected into the page MAIN world lives in a template
+// literal in this module's preload.js. Read that main-process-owned copy
+// instead of executing whatever string the renderer sends. Cached once:
+// the ASAR cannot change while the app runs.
+let hookSourceCache = null;
+function ownedHookSource() {
+  if (hookSourceCache !== null) return hookSourceCache;
+  hookSourceCache = false;
+  try {
+    const src = fs.readFileSync(path.join(__dirname, "preload.js"), "utf8");
+    const marker = "var hookCode = `";
+    const start = src.indexOf(marker);
+    if (start >= 0) {
+      let inner = "";
+      for (let i = start + marker.length; i < src.length; i += 1) {
+        const c = src[i];
+        if (c === "\\") {
+          inner += c + (src[i + 1] || "");
+          i += 1;
+          continue;
+        }
+        if (c === "`") break;
+        inner += c;
+      }
+      const code = new Function("return `" + inner + "`")();
+      if (
+        typeof code === "string" &&
+        code.length &&
+        code.length <= 4_000_000 &&
+        code.includes("__formaFetchHooked")
+      ) {
+        hookSourceCache = code;
+      }
+    }
+  } catch (err) {
+    log("[inject] hook source unreadable", { error: String(err?.message || err) });
+  }
+  return hookSourceCache;
+}
 
 function registerIpc() {
   ipcMain.handle(CH.getConfig, async () => ({
@@ -3203,6 +4257,7 @@ function registerIpc() {
   ipcMain.handle(CH.pool, async () => readPool());
 
   ipcMain.handle(CH.poolCreate, async (_e, count) => {
+    requireAgentLicense();
     const want = Math.min(LIMITS.poolMax, Math.max(1, Number(count) || 1));
     const created = [];
     for (let i = 0; i < want; i += 1) {
@@ -3264,6 +4319,7 @@ function registerIpc() {
   });
 
   ipcMain.handle(CH.archiveCapture, async () => {
+    requireAgentLicense();
     // A manual save must work even when the account is unhealthy: that is
     // exactly when the chats are about to be lost.
     const store = getStore();
@@ -3284,14 +4340,20 @@ function registerIpc() {
     return { id: archive.id, count: archive.count };
   });
 
-  ipcMain.handle(CH.archiveDelete, async (_e, id) => {
+  ipcMain.handle(CH.archiveDelete, async (_e, idOrIds) => {
+    const ids = (Array.isArray(idOrIds) ? idOrIds : [idOrIds]).map((x) => String(x || "").trim()).filter(Boolean);
     const store = getStore();
     if (store) {
-      await store.remove(id);
+      if (typeof store.removeBatch === "function") await store.removeBatch(ids);
+      else for (const id of ids) await store.remove(id);
+      try { getBrain()?.deleteChatNodes?.(ids); } catch {}
       return { ok: true };
     }
-    const safe = String(id).replace(/[^a-zA-Z0-9-]/g, "");
-    await fsp.unlink(path.join(rootDir, "archive", `${safe}.json`)).catch(() => {});
+    for (const id of ids) {
+      const safe = String(id).replace(/[^a-zA-Z0-9-]/g, "");
+      await fsp.unlink(path.join(rootDir, "archive", `${safe}.json`)).catch(() => {});
+    }
+    try { getBrain()?.deleteChatNodes?.(ids); } catch {}
     return { ok: true };
   });
 
@@ -3308,7 +4370,30 @@ function registerIpc() {
   ipcMain.handle(CH.localChatSave, async (_e, raw) => {
     const store = getStore();
     if (!store || !raw) return { ok: false };
-    await store.saveRaw(raw, cfg.currentEmail);
+    const saved = await store.saveRaw(raw, cfg.currentEmail);
+    if (!saved) return { ok: true, skippedDeleted: true };
+    try {
+      const b = getBrain();
+      if (b && raw.uuid && raw.name) {
+        const msgs = Array.isArray(raw.chat_messages) ? raw.chat_messages : [];
+        let snippet = "";
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const txt = messageText(msgs[i]).replace(/\[FORMA_CONTEXT\][\s\S]*?\[\/FORMA_CONTEXT\]\s*/g, "").trim();
+          if (txt && !txt.startsWith("FORMA_TOOL_RESULT ")) {
+            snippet = txt.slice(0, 260);
+            break;
+          }
+        }
+        b.indexChatMeta({
+          chatId: raw.uuid,
+          title: raw.name,
+          snippet,
+          messageCount: msgs.length,
+          updatedAt: raw.updated_at || nowIso(),
+          email: cfg.currentEmail || null,
+        });
+      }
+    } catch {}
     return { ok: true };
   });
 
@@ -3330,10 +4415,15 @@ function registerIpc() {
     return store.rename(payload.uuid, payload.name);
   });
 
-  ipcMain.handle(CH.localChatDelete, async (_e, uuid) => {
+  ipcMain.handle(CH.localChatDelete, async (_e, uuidOrUuids) => {
+    const ids = (Array.isArray(uuidOrUuids) ? uuidOrUuids : [uuidOrUuids])
+      .map((x) => String(x || "").trim())
+      .filter(Boolean);
     const store = getStore();
-    if (!store || !uuid) return false;
-    await store.remove(uuid);
+    if (!store || !ids.length) return false;
+    if (typeof store.removeBatch === "function") await store.removeBatch(ids);
+    else for (const id of ids) await store.remove(id);
+    try { getBrain()?.deleteChatNodes?.(ids); } catch {}
     return true;
   });
 
@@ -3348,13 +4438,22 @@ function registerIpc() {
   // webContents.executeJavaScript always targets the main world.
   ipcMain.on(CH.injectMain, (e, code) => {
     try {
-      if (typeof code !== "string" || !code.length || code.length > 4_000_000) {
-        log("[inject] rejected payload", { type: typeof code, len: code ? String(code).length : 0 });
+      // Prefer the hook copy owned by this module over the renderer-supplied
+      // string; the payload is only a fallback for packaging-layout changes.
+      const owned = ownedHookSource();
+      const src = owned || code;
+      if (!owned) {
+        log("[inject] FALLBACK to renderer-supplied payload", {
+          len: typeof code === "string" ? code.length : 0,
+        });
+      }
+      if (typeof src !== "string" || !src.length || src.length > 4_000_000) {
+        log("[inject] rejected payload", { type: typeof src, len: src ? String(src).length : 0 });
         return;
       }
       const wc = e.sender;
       if (!wc || wc.isDestroyed()) return;
-      Promise.resolve(wc.executeJavaScript(code, true))
+      Promise.resolve(wc.executeJavaScript(src, true))
         .then(() => {
           if (wc.isDestroyed()) return;
           const probe =
@@ -3388,10 +4487,92 @@ function registerIpc() {
   });
 
   ipcMain.handle(CH.warpRotate, async () => {
+    requireAgentLicense();
     try {
       return await warpRotate();
     } catch (err) {
       return { ok: false, error: err?.message || String(err) };
+    }
+  });
+
+  ipcMain.handle(CH.egressList, async () => {
+    const cache = await readEgressCache();
+    const byId = new Map((cache.items || []).map((row) => [row.id, row]));
+    return {
+      at: cache.at || 0,
+      mode: cfg.egressMode || "both",
+      items: egressCandidates().map((candidate) => {
+        const cached = byId.get(candidate.id);
+        return {
+          id: candidate.id,
+          label: candidate.label,
+          kind: candidate.kind,
+          ip: cached?.ip || null,
+          gated: cached ? Boolean(cached.gated) : null,
+          ok: cached ? Boolean(cached.ok) : null,
+          checkedAt: cached ? cache.at : 0,
+          error: cached?.error || "",
+        };
+      }),
+    };
+  });
+
+  ipcMain.handle(CH.egressScan, async () => {
+    try {
+      const items = await scanEgress(undefined, { useCache: false });
+      return { ok: true, items };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err), items: [] };
+    }
+  });
+
+  ipcMain.handle(CH.vaultList, async () => {
+    const list = await readAccounts();
+    return list.map((a) => ({
+      id: a.id,
+      name: a.name,
+      email: a.email,
+      provider: a.provider,
+      orgId: a.orgId || "",
+      valid: a.valid !== false,
+      lastUsedAt: a.lastUsedAt || "",
+      lastCheckedAt: a.lastCheckedAt || "",
+      createdAt: a.createdAt || "",
+      current: a.email === cfg.currentEmail,
+      hasKey: Boolean(a.sessionKey),
+    }));
+  });
+
+  ipcMain.handle(CH.vaultUse, async (_e, email) => {
+    requireAgentLicense();
+    if (running) return { ok: false, error: "a reset is already running" };
+    const controller = new AbortController();
+    const id = crypto.randomUUID();
+    running = { id, controller };
+    try {
+      const list = await readAccounts();
+      const target = list.find((a) => a && a.email === email && a.sessionKey);
+      if (!target) return { ok: false, error: "account not found" };
+      const probe = await probeVaultAccount(target, controller.signal);
+      if (!probe.ok) {
+        await updateAccount(target.email, { valid: false, lastCheckedAt: nowIso() }).catch(() => {});
+        return { ok: false, error: "session expired" };
+      }
+      emit({ runId: id, pct: 90, phase: "switch", message: "Switching account." });
+      await clearClaudeCookies().catch(() => {});
+      await injectSession(probe.account.sessionKey);
+      cfg.currentEmail = probe.account.email;
+      await writeJson(configPath(), cfg).catch(() => {});
+      await updateAccount(probe.account.email, { lastUsedAt: nowIso(), valid: true }).catch(() => {});
+      reloadClaudeViews();
+      await sleep(1200, controller.signal);
+      const ready = await ensureChatReady((e) => emit({ runId: id, ...e }), controller.signal);
+      emit({ runId: id, pct: 100, phase: "done", message: "Account switched." });
+      return { ok: true, name: probe.account.name, ready };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    } finally {
+      running = null;
     }
   });
 
@@ -3447,7 +4628,12 @@ function registerIpc() {
       log("[agent] header skipped: disabled");
       return null;
     }
-    return { header: await a.buildPromptHeader(), mode: st.mode, toolsCount: st.toolsCount };
+    return { header: await a.buildPromptHeader(), mode: st.mode, toolsCount: st.toolsCount, summaryEveryN: st.summaryEveryN };
+  });
+
+  ipcMain.handle(CH.agentSummaries, async (_e, limit) => {
+    const a = getAgent();
+    return a ? a.getRecentSummaries(limit) : [];
   });
 
   ipcMain.handle(CH.agentExec, async (e, payload) => {
@@ -3472,6 +4658,13 @@ function registerIpc() {
     const a = getAgent();
     if (!a) throw new Error("Agent unavailable");
     return a.createSkill(args);
+  });
+
+  ipcMain.handle(CH.agentSkillRead, async (_e, id) => {
+    requireAgentLicense();
+    const a = getAgent();
+    if (!a) throw new Error("Agent unavailable");
+    return a.readSkill(id);
   });
 
   ipcMain.handle(CH.agentSkillActivate, async (_e, id) => {
@@ -3522,6 +4715,90 @@ function registerIpc() {
     if (!a) throw new Error("Agent unavailable");
     return a.workspaceRead(relPath);
   });
+
+  ipcMain.handle(CH.agentTurnFiles, async (_e, chatId) => {
+    const a = getAgent();
+    return a && a.getTurnFiles ? a.getTurnFiles(chatId || "default") : { chatId: chatId || "default", files: [], totals: { added: 0, removed: 0, count: 0 } };
+  });
+
+  ipcMain.handle(CH.agentUndoTurn, async (_e, payload) => {
+    requireAgentLicense();
+    const a = getAgent();
+    if (!a || !a.undoTurnFiles) throw new Error("Agent unavailable");
+    return a.undoTurnFiles(payload?.chatId || "default", payload?.path || "");
+  });
+
+  ipcMain.handle(CH.agentClearTurnFiles, async (_e, chatId) => {
+    const a = getAgent();
+    return a && a.clearTurnFiles ? a.clearTurnFiles(chatId || "default") : { ok: true, files: [] };
+  });
+
+  ipcMain.handle(CH.agentFileDiff, async (_e, payload) => {
+    const a = getAgent();
+    return a && a.getFileDiff ? a.getFileDiff(payload?.chatId || "default", payload?.path || "") : null;
+  });
+
+  ipcMain.handle(CH.brainState, async () => {
+    const b = getBrain();
+    return b ? b.getState() : { nodes: [], edges: [], unreadCount: 0, revision: 0, error: formaBrainError || "Brain graph unavailable" };
+  });
+
+  ipcMain.handle(CH.brainWrite, async (_e, payload) => {
+    const b = getBrain();
+    if (!b) throw new Error(formaBrainError || "Brain graph unavailable");
+    return b.writeBatch(payload || {}, { auto: false, markUnread: payload?.markUnread !== false });
+  });
+
+  ipcMain.handle(CH.brainDelete, async (_e, id) => {
+    const b = getBrain();
+    if (!b) throw new Error(formaBrainError || "Brain graph unavailable");
+    return b.removeNode(id);
+  });
+
+  ipcMain.handle(CH.brainMarkSeen, async () => {
+    const b = getBrain();
+    return b ? b.markSeen() : { nodes: [], edges: [], unreadCount: 0, revision: 0 };
+  });
+
+  ipcMain.handle(CH.brainClear, async () => {
+    const b = getBrain();
+    if (!b) throw new Error(formaBrainError || "Brain graph unavailable");
+    return b.clear();
+  });
+
+  ipcMain.handle(CH.brainSourcesAdd, async (e, payload) => {
+    const b = getBrain();
+    if (!b) throw new Error(formaBrainError || "Brain graph unavailable");
+    let folder = payload && typeof payload.path === "string" ? payload.path.trim() : "";
+    if (!folder) {
+      const { dialog } = require("electron");
+      const win = BrowserWindow.fromWebContents(e.sender) || BrowserWindow.getFocusedWindow();
+      const picked = await dialog.showOpenDialog(win || undefined, {
+        title: "Add folder to OptiGehirn",
+        buttonLabel: "Index folder",
+        properties: ["openDirectory"],
+      });
+      if (picked.canceled || !picked.filePaths || !picked.filePaths.length) {
+        return { ok: false, canceled: true, ...b.getState() };
+      }
+      folder = picked.filePaths[0];
+    }
+    return b.addSource(folder, payload && payload.label);
+  });
+
+  ipcMain.handle(CH.brainSourcesRemove, async (_e, id) => {
+    const b = getBrain();
+    if (!b) throw new Error(formaBrainError || "Brain graph unavailable");
+    return b.removeSource(id);
+  });
+
+  ipcMain.handle(CH.brainSourcesRescan, async (_e, id) => {
+    const b = getBrain();
+    if (!b) throw new Error(formaBrainError || "Brain graph unavailable");
+    if (id) return b.scanSourceById(id);
+    const results = await b.rescanStale(0);
+    return { ok: true, results, ...b.getState() };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -3544,6 +4821,17 @@ function boot() {
   log("boot", { version: app.getVersion(), root: rootDir });
   registerIpc();
   app.whenReady().then(() => {
+    // Refresh indexed folders in the background (at most once every 6 hours).
+    setTimeout(() => {
+      try {
+        const b = getBrain();
+        if (b && b.rescanStale) {
+          b.rescanStale(6 * 60 * 60 * 1000)
+            .then((r) => { if (r && r.length) log("brain rescan", { sources: r.length }); })
+            .catch(() => {});
+        }
+      } catch {}
+    }, 6000);
     try {
       const ses = claudeSession();
       if (ses && ses.webRequest && !ses.__formaNetLogged) {
@@ -3597,6 +4885,7 @@ function boot() {
         });
       }
     } catch {}
+    try { getBrain(); } catch {}
     try { getAgent(); } catch {}
   });
   app.on("before-quit", () => {
@@ -3624,6 +4913,14 @@ function boot() {
       });
       const snap = forma.license.snapshot();
       log("[forma] license core ready", { status: snap.status, device: String(snap.device || "").slice(0, 8) });
+      // Lock gate (forma-main contract): idempotent, auto-removed on license
+      // 'active'. Must never break boot; skipped silently on older cores.
+      try {
+        const win = await waitHostWindow();
+        if (win) forma?.showLock?.(win);
+      } catch (err) {
+        log("[forma] lock install failed", { error: String(err?.message || err) });
+      }
     } catch (err) {
       log("[forma] install failed", { error: String(err?.message || err) });
     }

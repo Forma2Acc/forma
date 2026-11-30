@@ -306,12 +306,77 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
   const aliasesPath = path.join(base, 'aliases.json');
   const journalPath = path.join(base, 'journal.ndjson');
   const snapshotPath = path.join(base, 'pre-reset-snapshot.json');
+  const deletedPath = path.join(base, 'deleted.json');
 
   let lock = null;
   let migrated = false;
   let journalReplayed = false;
   let indexCache = null;
   let indexCacheMtimeMs = -1;
+  let deletedCache = null;
+  let deletedCacheMtimeMs = -1;
+
+  function normUuidLower(uuid) {
+    const s = String(uuid || '').trim().toLowerCase();
+    return /^[a-f0-9-]{36}$/.test(s) ? s : '';
+  }
+
+  async function loadDeletedSet() {
+    try {
+      const st = await fsp.stat(deletedPath).catch(() => null);
+      if (deletedCache && st && deletedCacheMtimeMs === st.mtimeMs) {
+        return deletedCache;
+      }
+      const raw = st ? await readJson(deletedPath, null) : null;
+      const arr = Array.isArray(raw?.uuids) ? raw.uuids : Array.isArray(raw) ? raw : [];
+      const set = new Set();
+      for (const u of arr) {
+        const clean = normUuidLower(u);
+        if (clean) set.add(clean);
+      }
+      deletedCache = set;
+      deletedCacheMtimeMs = st ? st.mtimeMs : 0;
+      return set;
+    } catch {
+      if (!deletedCache) deletedCache = new Set();
+      return deletedCache;
+    }
+  }
+
+  async function isDeletedUuid(uuid) {
+    const clean = normUuidLower(uuid);
+    if (!clean) return false;
+    const set = await loadDeletedSet();
+    return set.has(clean);
+  }
+
+  async function addDeletedTombstones(uuids) {
+    await ensureDirs();
+    const set = await loadDeletedSet();
+    const list = Array.isArray(uuids) ? uuids : [uuids];
+    let added = 0;
+    for (const u of list) {
+      const clean = normUuidLower(u);
+      if (clean && !set.has(clean)) {
+        set.add(clean);
+        added += 1;
+      }
+    }
+    if (added > 0 || !fs.existsSync(deletedPath)) {
+      await writeJsonAtomic(deletedPath, {
+        uuids: Array.from(set).sort(),
+        updatedAt: nowIso(),
+      });
+      try {
+        const st = await fsp.stat(deletedPath);
+        deletedCacheMtimeMs = st.mtimeMs;
+      } catch {
+        deletedCacheMtimeMs = Date.now();
+      }
+    }
+    deletedCache = set;
+    return set;
+  }
 
   function canEncryptAtRest() {
     try {
@@ -393,7 +458,9 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
         if (ev.op === 'begin' || ev.op === 'blob') pending.set(ev.uuid, ev);
         else if (ev.op === 'commit') pending.delete(ev.uuid);
       }
+      const deletedSet = await loadDeletedSet();
       for (const [uuid, ev] of pending.entries()) {
+        if (deletedSet.has(normUuidLower(uuid))) continue;
         if (ev.sha256) {
           const blobFile = path.join(blobsDir, `${ev.sha256}.json`);
           const blobRaw = await readConvJson(blobFile, null);
@@ -673,6 +740,7 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
     if (!raw?.uuid) return null;
     const uuid = String(raw.uuid);
     if (!/^[a-f0-9-]{36}$/i.test(uuid)) return null;
+    if (await isDeletedUuid(uuid)) return null;
     const file = path.join(rawDir, `${uuid}.json`);
     const prev = await readConvJson(file, null);
     const prevLen = Array.isArray(prev?.chat_messages) ? prev.chat_messages.length : 0;
@@ -702,6 +770,8 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
   }
 
   async function saveConversation(conv, raw = null, _skipAliasSync = false) {
+    if (!conv?.uuid) return null;
+    if (await isDeletedUuid(conv.uuid)) return null;
     const file = path.join(convDir, `${conv.uuid}.json`);
     const previous = await readConvJson(file, null);
     const merged = mergeConversation(previous, conv);
@@ -735,12 +805,19 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
   async function rebuildIndex() {
     const prevIndex = await readJson(indexPath, null);
     const nextRev = Number(prevIndex?.rev || 0) + 1;
+    const deletedSet = await loadDeletedSet();
     const files = (await fsp.readdir(convDir).catch(() => [])).filter((f) => f.endsWith('.json'));
     const rows = [];
     let totalMessages = 0;
     for (const f of files) {
       const conv = await readConvJson(path.join(convDir, f), null);
       if (!conv) continue;
+      const lower = normUuidLower(conv.uuid);
+      if (lower && deletedSet.has(lower)) {
+        await fsp.unlink(path.join(convDir, f)).catch(() => {});
+        await fsp.unlink(path.join(rawDir, f)).catch(() => {});
+        continue;
+      }
       const raw = await readConvJson(path.join(rawDir, f), null);
       const rawMsgs = Array.isArray(raw?.chat_messages) ? raw.chat_messages : [];
       const leafUuid = raw?.current_leaf_message_uuid || (rawMsgs.length ? rawMsgs[rawMsgs.length - 1]?.uuid || null : null);
@@ -785,16 +862,20 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
     if (migrated) return 0;
     migrated = true;
     await ensureDirs();
+    const deletedSet = await loadDeletedSet();
     const entries = await fsp.readdir(base, { withFileTypes: true }).catch(() => []);
     let imported = 0;
+    let renamed = 0;
     for (const ent of entries) {
       if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
-      if (['index.json', 'orgs.json', '_failures.json', 'aliases.json'].includes(ent.name)) continue;
-      const legacy = await readJson(path.join(base, ent.name), null);
+      if (['index.json', 'orgs.json', '_failures.json', 'aliases.json', 'deleted.json', 'pre-reset-snapshot.json'].includes(ent.name)) continue;
+      const fullPath = path.join(base, ent.name);
+      const legacy = await readJson(fullPath, null);
       if (!legacy || !Array.isArray(legacy.conversations)) continue;
       const email = legacy.email || null;
       for (const c of legacy.conversations) {
         if (!c?.uuid || !/^[a-f0-9-]{36}$/i.test(String(c.uuid))) continue;
+        if (deletedSet.has(normUuidLower(c.uuid))) continue;
         const norm = {
           uuid: c.uuid,
           name: c.name || 'Untitled',
@@ -805,17 +886,27 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
           messages: (c.messages || []).map((m, idx) => normaliseMessage(m, idx)),
           capturedAt: legacy.capturedAt || nowIso(),
         };
-        await saveConversation(norm);
+        const saved = await saveConversation(norm);
+        if (!saved) continue;
         const rawFile = path.join(rawDir, `${c.uuid}.json`);
         if (!fs.existsSync(rawFile)) {
           await writeJsonAtomic(rawFile, synthesiseRawConversation(norm)).catch(() => {});
         }
         imported += 1;
       }
+      const migratedPath = `${fullPath}.migrated`;
+      try {
+        if (fs.existsSync(migratedPath)) {
+          await fsp.unlink(fullPath).catch(() => {});
+        } else {
+          await fsp.rename(fullPath, migratedPath);
+        }
+        renamed += 1;
+      } catch {}
     }
-    if (imported > 0) {
-      await rebuildIndex();
-      log('[archive] imported legacy snapshots', { imported });
+    if (imported > 0 || renamed > 0) {
+      if (imported > 0) await rebuildIndex();
+      log('[archive] imported legacy snapshots', { imported, renamed });
     }
     return imported;
   }
@@ -889,8 +980,10 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
       if (signal?.aborted) break;
       emit({ step: 'archive', state: 'list' });
       let list = [];
+      const deletedSet = await loadDeletedSet();
       try {
-        list = await listConversations(target.org.uuid, target.sessionKey, signal);
+        const rawList = await listConversations(target.org.uuid, target.sessionKey, signal);
+        list = rawList.filter((it) => !deletedSet.has(normUuidLower(it?.uuid)));
       } catch {
         continue;
       }
@@ -909,8 +1002,10 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
           try {
             const fetched = await fetchConversation(target.org.uuid, item, target.sessionKey, signal, target.email);
             const merged = await saveConversation(fetched.conv, fetched.raw);
-            bytes += Buffer.byteLength(JSON.stringify(merged));
-            saved += 1;
+            if (merged) {
+              bytes += Buffer.byteLength(JSON.stringify(merged));
+              saved += 1;
+            }
             emit({ step: 'archive', state: 'progress', done: saved, total: list.length });
           } catch (err) {
             failures.push({ uuid: item.uuid, name: item.name, error: String(err?.message || err) });
@@ -1000,9 +1095,11 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
         const resolvedEmail = (acctRes?.ok && acctRes.json?.email_address) || email || org.name || 'unknown';
 
         emit({ step: 'archive', state: 'list', message: 'Reading conversations…' });
+        const deletedSet = await loadDeletedSet();
         let list = [];
         try {
-          list = await listConversations(org.uuid, sessionKey, barrierCtrl.signal);
+          const rawList = await listConversations(org.uuid, sessionKey, barrierCtrl.signal);
+          list = rawList.filter((it) => !deletedSet.has(normUuidLower(it?.uuid)));
         } catch (err) {
           return {
             ok: false,
@@ -1048,12 +1145,14 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
               await appendJournal({ op: 'begin', uuid: item.uuid });
               const fetched = await fetchConversation(org.uuid, item, sessionKey, barrierCtrl.signal, resolvedEmail);
               const merged = await saveConversation(fetched.conv, fetched.raw);
-              bytes += Buffer.byteLength(JSON.stringify(merged));
-              captured += 1;
-              if ((merged.messageCount || 0) < 1) {
-                emptyCount += 1;
-                const expectedMsgs = listMessageCount(item);
-                if (expectedMsgs !== null && expectedMsgs > 0) lossyCount += 1;
+              if (merged) {
+                bytes += Buffer.byteLength(JSON.stringify(merged));
+                captured += 1;
+                if ((merged.messageCount || 0) < 1) {
+                  emptyCount += 1;
+                  const expectedMsgs = listMessageCount(item);
+                  if (expectedMsgs !== null && expectedMsgs > 0) lossyCount += 1;
+                }
               }
               emit({
                 step: 'archive',
@@ -1083,11 +1182,13 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
                 await appendJournal({ op: 'begin', uuid: f.uuid });
                 const fetched = await fetchConversation(org.uuid, f, sessionKey, barrierCtrl.signal, resolvedEmail);
                 const merged = await saveConversation(fetched.conv, fetched.raw);
-                captured += 1;
-                if ((merged.messageCount || 0) < 1) {
-                  emptyCount += 1;
-                  const expectedMsgs = listMessageCount(f);
-                  if (expectedMsgs !== null && expectedMsgs > 0) lossyCount += 1;
+                if (merged) {
+                  captured += 1;
+                  if ((merged.messageCount || 0) < 1) {
+                    emptyCount += 1;
+                    const expectedMsgs = listMessageCount(f);
+                    if (expectedMsgs !== null && expectedMsgs > 0) lossyCount += 1;
+                  }
                 }
               } catch (err) {
                 stillFailed.push({ ...f, error: String(err?.message || err) });
@@ -1213,7 +1314,8 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
 
   async function listIndex({ offset = 0, limit = 0, sinceDays = 0 } = {}) {
     const index = await readIndexCached();
-    let items = Array.isArray(index.items) ? index.items : [];
+    const deletedSet = await loadDeletedSet();
+    let items = (Array.isArray(index.items) ? index.items : []).filter((c) => c?.uuid && !deletedSet.has(normUuidLower(c.uuid)));
     if (sinceDays > 0) {
       const cutoff = Date.now() - sinceDays * 24 * 60 * 60 * 1000;
       items = items.filter((c) => parseTs(c.updatedAt || c.capturedAt || c.createdAt) >= cutoff);
@@ -1225,7 +1327,7 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
     return {
       rev: index.rev || 0,
       updatedAt: index.updatedAt || null,
-      conversations: index.conversations || total,
+      conversations: total,
       messages: index.messages || 0,
       total,
       offset: start,
@@ -1239,11 +1341,16 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
     if (opts && (opts.offset || opts.limit || opts.sinceDays)) {
       return listIndex(opts);
     }
-    return readIndexCached();
+    const index = await readIndexCached();
+    const deletedSet = await loadDeletedSet();
+    const filtered = (Array.isArray(index.items) ? index.items : []).filter((c) => c?.uuid && !deletedSet.has(normUuidLower(c.uuid)));
+    if (filtered.length === (index.items || []).length) return index;
+    return { ...index, conversations: filtered.length, items: filtered };
   }
 
   async function get(uuid) {
     if (!/^[a-f0-9-]{36}$/i.test(String(uuid))) throw new Error('invalid conversation id');
+    if (await isDeletedUuid(uuid)) return null;
     return readConvJson(path.join(convDir, `${uuid}.json`), null);
   }
 
@@ -1272,9 +1379,11 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
 
   async function saveRaw(raw, email = null) {
     if (!raw?.uuid || !/^[a-f0-9-]{36}$/i.test(String(raw.uuid))) return null;
+    if (await isDeletedUuid(raw.uuid)) return null;
     await ensureDirs();
     const conv = normaliseConversation(raw, raw, email);
     const merged = await saveConversation(conv, raw);
+    if (!merged) return null;
     await rebuildIndex().catch(() => {});
     return merged;
   }
@@ -1283,6 +1392,7 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
     if (!/^[a-f0-9-]{36}$/i.test(String(uuid))) return null;
     await migrateLegacyArchives().catch(() => {});
     await replayJournal().catch(() => {});
+    if (await isDeletedUuid(uuid)) return null;
     const rawFile = path.join(rawDir, `${uuid}.json`);
     let raw = await readConvJson(rawFile, null);
     if (!raw || !Array.isArray(raw.chat_messages) || raw.chat_messages.length === 0) {
@@ -1341,6 +1451,7 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
    */
   async function listForSidebar({ offset = 0, limit = 0 } = {}) {
     const index = await readIndexCached();
+    const deletedSet = await loadDeletedSet();
     const seen = new Set();
     const out = [];
     const excluded = [];
@@ -1350,6 +1461,10 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
         continue;
       }
       const lower = String(c.uuid).toLowerCase();
+      if (deletedSet.has(lower)) {
+        excluded.push({ uuid: c.uuid, reason: 'tombstoned-deleted' });
+        continue;
+      }
       if (seen.has(lower)) {
         excluded.push({ uuid: c.uuid, reason: 'duplicate-index-entry' });
         continue;
@@ -1438,24 +1553,69 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
     return map[`${orgUuid}:${oldUuid}`];
   }
 
-  async function remove(uuid) {
-    if (!/^[a-f0-9-]{36}$/i.test(String(uuid))) throw new Error('invalid conversation id');
-    const targetLower = String(uuid).toLowerCase();
+  async function removeBatch(uuids) {
+    await ensureDirs();
+    const arr = Array.isArray(uuids) ? uuids : [uuids];
+    const normalized = [];
+    for (const item of arr) {
+      const clean = normUuidLower(item);
+      if (clean && !normalized.includes(clean)) normalized.push(clean);
+    }
+    if (!normalized.length) return rebuildIndex();
+
+    const targetSet = new Set(normalized);
+    await addDeletedTombstones(normalized);
+
     const map = (await readJson(aliasesPath, null)) || {};
     let mapChanged = false;
     for (const [k, v] of Object.entries(map)) {
       const idx = k.indexOf(':');
       const oldId = idx >= 0 ? k.slice(idx + 1).toLowerCase() : '';
       const newId = v?.newUuid ? String(v.newUuid).toLowerCase() : '';
-      if (oldId === targetLower || newId === targetLower) {
+      if (targetSet.has(oldId) || targetSet.has(newId)) {
         delete map[k];
         mapChanged = true;
       }
     }
     if (mapChanged) await writeJsonAtomic(aliasesPath, map).catch(() => {});
-    await fsp.unlink(path.join(convDir, `${uuid}.json`)).catch(() => {});
-    await fsp.unlink(path.join(rawDir, `${uuid}.json`)).catch(() => {});
-    return rebuildIndex();
+
+    for (const id of normalized) {
+      await fsp.unlink(path.join(convDir, `${id}.json`)).catch(() => {});
+      await fsp.unlink(path.join(rawDir, `${id}.json`)).catch(() => {});
+    }
+    // Also clean mixed-case filenames if any exist on case-sensitive filesystems
+    for (const dir of [convDir, rawDir]) {
+      const files = await fsp.readdir(dir).catch(() => []);
+      for (const f of files) {
+        if (!f.endsWith('.json')) continue;
+        const stem = f.slice(0, -5).toLowerCase();
+        if (targetSet.has(stem)) await fsp.unlink(path.join(dir, f)).catch(() => {});
+      }
+    }
+
+    const index = await rebuildIndex();
+
+    const snapshot = await readJson(snapshotPath, null);
+    if (snapshot && typeof snapshot === 'object') {
+      if (Array.isArray(snapshot.items)) {
+        snapshot.items = snapshot.items.filter((it) => !targetSet.has(normUuidLower(it?.uuid || it)));
+      }
+      if (Array.isArray(snapshot.conversations)) {
+        snapshot.conversations = snapshot.conversations.filter((it) => !targetSet.has(normUuidLower(it?.uuid || it)));
+      }
+      snapshot.conversationCount = index.conversations;
+      snapshot.messageCount = index.messages;
+      snapshot.rev = index.rev;
+      snapshot.sha256OfIndex = index._sha256 || snapshot.sha256OfIndex;
+      await writeJsonAtomic(snapshotPath, snapshot).catch(() => {});
+    }
+
+    return index;
+  }
+
+  async function remove(uuid) {
+    if (!/^[a-f0-9-]{36}$/i.test(String(uuid))) throw new Error('invalid conversation id');
+    return removeBatch([uuid]);
   }
 
   async function stats() {
@@ -1490,6 +1650,8 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
     setAlias,
     getAliasMap,
     remove,
+    removeBatch,
+    isDeleted: isDeletedUuid,
     stats,
     rebuildIndex,
     replayJournal,
