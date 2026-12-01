@@ -127,7 +127,25 @@ async function pruneUpdateCache(root, { keepFile = null, keepLatest = 2, partMax
   return summary;
 }
 
+const PINNED_UPDATE_PUBLIC_KEY_PEM = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAgY+5jPgssrB3q6O1yjPu0VQM/Z0HVFc2n5ZwV9egKBM=\n-----END PUBLIC KEY-----\n';
+const PINNED_GITHUB_OWNER = 'Forma2Acc';
+const PINNED_GITHUB_REPO = 'forma';
+
+function pinnedUpdateConfig(config) {
+  const safe = { ...config, github: { ...((config && config.github) || {}) } };
+  if (safe.updatePublicKey !== PINNED_UPDATE_PUBLIC_KEY_PEM) {
+    console.warn('update public key does not match the pinned key — using pinned key');
+    safe.updatePublicKey = PINNED_UPDATE_PUBLIC_KEY_PEM;
+  }
+  if (safe.github.owner !== PINNED_GITHUB_OWNER || safe.github.repo !== PINNED_GITHUB_REPO) {
+    console.warn('github repository does not match the pinned repository — using pinned repository');
+    safe.github = { owner: PINNED_GITHUB_OWNER, repo: PINNED_GITHUB_REPO };
+  }
+  return safe;
+}
+
 function verifyRelease(envelope, config, current) {
+  config = pinnedUpdateConfig(config);
   if (
     typeof envelope?.payload !== 'string' ||
     envelope.payload.length > 12000 ||
@@ -231,9 +249,8 @@ class SignedUpdater extends EventEmitter {
   }
 
   async fetchGithubEnvelope() {
-    if (!this.config?.github?.owner || !this.config?.github?.repo) return null;
     try {
-      const { owner, repo } = this.config.github;
+      const { owner, repo } = pinnedUpdateConfig(this.config).github;
       const readReleaseManifest = async (release) => {
         if (!release || release.draft || release.prerelease) return null;
         const asset = release.assets?.find((x) => x.name === 'forma-update.json');

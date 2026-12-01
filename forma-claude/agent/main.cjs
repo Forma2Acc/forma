@@ -198,13 +198,16 @@ const DEFAULT_CONFIG = {
   keepHistory: 0,
   nameSeq: 0,
   currentEmail: "",
-  useWarp: true,
-  // Egress rotation: every signup attempt gets its own outbound address.
-  // "warp" uses the local Cloudflare WARP proxy, "pool" walks proxyPool,
-  // "both" interleaves them. Direct is always the last resort.
-  egressMode: "both",
+  // Direct is the default. WARP is optional and must never be switched off by
+  // the reset itself: toggling the machine's tunnel mid-reset is what produced
+  // "no connection" and blank chats.
+  useWarp: false,
+  // Egress rotation: every signup attempt can get its own outbound address.
+  // "direct" is the default, "pool" walks proxyPool, "warp"/"both" are opt-in.
+  egressMode: "direct",
   proxyPool: [],
-  rotateOnReset: true,
+  rotateOnReset: false,
+  networkVersion: 2,
   // Rotate to a still-valid account from the local vault when the provider
   // refuses new signups. That is what keeps the button working during a gate.
   vaultRotation: true,
@@ -257,6 +260,16 @@ function loadConfigSync() {
     cfg = { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
   } catch {
     cfg = { ...DEFAULT_CONFIG };
+  }
+  // One-time migration: older builds defaulted to WARP + a WARP-off bypass.
+  // That bypass disconnected the whole machine from its tunnel, so the reset
+  // failed and chat restoration showed "no connection". Direct is the new
+  // default; WARP/proxy rotation is only used when explicitly selected.
+  if (Number(cfg.networkVersion) < 2) {
+    cfg.networkVersion = 2;
+    cfg.useWarp = false;
+    cfg.rotateOnReset = false;
+    if (!cfg.egressMode || cfg.egressMode === "both" || cfg.egressMode === "warp") cfg.egressMode = "direct";
   }
   return cfg;
 }
@@ -844,21 +857,7 @@ async function warpStatus(force = false) {
   return warpState;
 }
 
-async function warpEnsureConnected() {
-  const st = await warpStatus(true);
-  if (!st.available) return { ok: false, reason: "not installed" };
-  if (st.connected) return { ok: true, connected: true, port: st.port };
-  const res = await runWarpCli(["connect"], 25_000);
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    const now = await warpStatus(true);
-    if (now.connected) return { ok: true, connected: true, port: now.port };
-    await sleep(800);
-  }
-  return { ok: false, reason: res.out.trim().slice(0, 120) };
-}
-
-/** Reconnects WARP and reports the egress address before and after. */
+/** Explicit, user-initiated WARP reconnect. Never called by a reset. */
 async function warpRotate() {
   const before = await proxiedIp();
   await runWarpCli(["disconnect"], 20_000);
@@ -875,63 +874,6 @@ async function warpRotate() {
   const rotated = !!before && !!after && before !== after;
   log("[warp] rotate", { before, after, rotated });
   return { ok: true, before, after, rotated };
-}
-
-// WARP is always-on on this machine, so "warp" and "direct" leave through the
-// same address. Switching WARP off drops the whole machine onto the ISP
-// address: the only second exit available without a proxy pool.
-const bypass = { active: false, ip: null };
-
-async function warpBypassOn() {
-  if (bypass.active) return true;
-  const st = await warpStatus(true);
-  if (!st.available || !st.connected) return true;
-  await runWarpCli(["disconnect"], 20_000);
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    const now = await warpStatus(true);
-    if (!now.connected) break;
-    await sleep(600);
-  }
-  await sleep(800);
-  bypass.active = true;
-  bypass.ip = await egressIp("");
-  log("[egress] bypass on", { ip: bypass.ip });
-  return true;
-}
-
-/** Restores WARP after a bypass attempt, whatever happened to it. */
-async function warpBypassOff() {
-  if (!bypass.active) return;
-  bypass.active = false;
-  await runWarpCli(["connect"], 25_000);
-  const deadline = Date.now() + 25_000;
-  while (Date.now() < deadline) {
-    const now = await warpStatus(true);
-    if (now.connected) break;
-    await sleep(700);
-  }
-  await sleep(700);
-  log("[egress] bypass off", { ip: await egressIp("") });
-}
-
-function warpProxyRules() {
-  const port = warpState.port || 40000;
-  return `http=127.0.0.1:${port};https=127.0.0.1:${port}`;
-}
-
-/** Points a session at the WARP proxy. Returns false when WARP is unusable. */
-async function applyWarpProxy(ses) {
-  const st = await warpStatus();
-  if (!st.available) return false;
-  try {
-    await ses.setProxy({ proxyRules: warpProxyRules() });
-    log("[warp] proxy applied", { port: st.port, connected: st.connected });
-    return true;
-  } catch (err) {
-    log("[warp] proxy failed", { error: err?.message || String(err) });
-    return false;
-  }
 }
 
 /** Public egress address as seen through the WARP proxy. */
@@ -980,21 +922,12 @@ function parseProxyEntry(raw) {
 
 function egressCandidates() {
   const out = [];
-  const mode = cfg.egressMode || "both";
-  if (mode === "warp" || mode === "both") {
-    out.push({
-      id: "warp",
-      label: "Cloudflare WARP",
-      kind: "warp",
-      rules: warpProxyRules(),
-    });
-  }
-  if (mode === "pool" || mode === "both") {
-    (Array.isArray(cfg.proxyPool) ? cfg.proxyPool : []).forEach((entry, index) => {
-      const parsed = parseProxyEntry(entry);
-      if (parsed) out.push({ id: `proxy-${index}`, label: parsed.label, kind: "proxy", rules: parsed.rules });
-    });
-  }
+  // Configured proxies are optional. The machine's own connection is always a
+  // candidate, so a reset never needs a VPN, a tunnel or a proxy to work.
+  (Array.isArray(cfg.proxyPool) ? cfg.proxyPool : []).forEach((entry, index) => {
+    const parsed = parseProxyEntry(entry);
+    if (parsed) out.push({ id: `proxy-${index}`, label: parsed.label, kind: "proxy", rules: parsed.rules });
+  });
   out.push({ id: "direct", label: "Direct", kind: "direct", rules: "" });
   return out;
 }
@@ -1042,15 +975,13 @@ async function egressIp(rules) {
 /** One egress, checked end to end: address + whether claude.ai gates it. */
 async function probeEgress(candidate, signal) {
   if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "ECANCEL" });
-  if (candidate.kind === "warp") {
-    const warp = await withTimeout(warpEnsureConnected(), 25_000, "warp-connect", { ok: false });
-    if (!warp || !warp.ok) return { ...candidate, ok: false, ip: null, gated: true, error: "warp offline" };
-  }
+  // No tunnel is ever started or stopped here. A candidate either works as
+  // configured or it does not; the reset never changes the machine's network.
   const started = Date.now();
   const ip = await egressIp(candidate.rules);
-  if (!ip) return { ...candidate, ok: false, ip: null, gated: true, error: "no egress", ms: Date.now() - started };
+  if (!ip) return { ...candidate, ok: false, ip: null, gated: false, error: "no egress", ms: Date.now() - started };
   const page = await curlThrough(candidate.rules, `${CLAUDE_ORIGIN}/login`, 18_000);
-  if (page === null) return { ...candidate, ok: false, ip, gated: true, error: "login unreachable", ms: Date.now() - started };
+  if (page === null) return { ...candidate, ok: false, ip, gated: false, error: "login unreachable", ms: Date.now() - started };
   const gated = GATE_RE.test(page);
   return { ...candidate, ok: !gated, ip, gated, error: gated ? "signup gate" : "", ms: Date.now() - started };
 }
@@ -1103,7 +1034,15 @@ async function scanEgress(signal, { useCache = false, maxAgeMs = 90_000 } = {}) 
  * Ordered egress plan for a reset: verified-clean first, unverified next, the
  * known-gated ones last so they are only tried when nothing better is left.
  */
-async function egressPlan(signal, { attempts = 3, avoid = [], allowBypass = true } = {}) {
+async function egressPlan(signal, { attempts = 3, avoid = [] } = {}) {
+  const candidates = egressCandidates();
+  const skip = new Set(avoid);
+  // One exit is not a choice. Direct-only resets skip the network probe
+  // entirely, which removes 10-40 s of curl latency from every reset.
+  const usable = candidates.filter((c) => !skip.has(c.id));
+  if (usable.length <= 1) {
+    return { plan: usable, scanned: [], bypassReady: false };
+  }
   let scanned = [];
   try {
     scanned = await scanEgress(signal, { useCache: true });
@@ -1112,56 +1051,32 @@ async function egressPlan(signal, { attempts = 3, avoid = [], allowBypass = true
     scanned = [];
   }
   const byId = new Map(scanned.map((row) => [row.id, row]));
-  const skip = new Set(avoid);
   const order = (a, b) => {
     const ra = byId.get(a.id);
     const rb = byId.get(b.id);
     const score = (row) => (row ? (row.ok ? 0 : row.ip ? 2 : 3) : 1);
     return score(ra) - score(rb);
   };
-  const ordered = egressCandidates()
-    .filter((c) => !skip.has(c.id))
+  const ordered = usable
     .filter((c) => !byId.get(c.id)?.duplicateOf)
     .sort(order);
   // A known-gated address is a wasted attempt when a clean one exists.
   const hasClean = ordered.some((c) => byId.get(c.id)?.ok);
-  const mode = cfg.egressMode || "both";
-  // Turning WARP off is the only way to leave from an address that is not
-  // Cloudflare's, so it is the last resort when nothing scanned is clean.
-  const bypassReady = allowBypass && mode !== "pool" && cfg.rotateOnReset !== false && !skip.has("raw");
-  let plan;
-  if (hasClean) {
-    plan = ordered.filter((c) => !byId.get(c.id)?.gated).slice(0, Math.max(1, attempts));
-  } else if (bypassReady) {
-    // Every scanned address is known-gated: spend the attempt on the one
-    // address that has not been tested yet instead of repeating a refusal.
-    plan = [{ id: "raw", label: "Direct (WARP off)", kind: "raw", rules: "" }];
-  } else {
-    plan = ordered.slice(0, Math.max(1, attempts));
-  }
+  // No tunnel is toggled here. The plan only orders configured exits, and a
+  // failed probe never forces a machine-wide network change.
+  const plan = hasClean
+    ? ordered.filter((c) => !byId.get(c.id)?.gated).slice(0, Math.max(1, attempts))
+    : ordered.slice(0, Math.max(1, attempts));
   log("[egress] plan", { ids: plan.map((p) => `${p.id}:${byId.get(p.id)?.ok ? "clean" : byId.get(p.id)?.gated ? "gated" : "unknown"}`) });
-  return { plan, scanned, bypassReady };
+  return { plan, scanned, bypassReady: false };
 }
 
 /** Points a throwaway session at one egress. Returns false for direct. */
 async function applyEgress(ses, candidate) {
   try {
-    if (candidate && candidate.kind === "raw") {
-      await warpBypassOn();
-      await ses.setProxy({ mode: "direct" });
-      log("[egress] applied", { id: candidate.id, rules: "warp off" });
-      return true;
-    }
     if (!candidate || candidate.kind === "direct" || !candidate.rules) {
       await ses.setProxy({ mode: "direct" });
       return false;
-    }
-    if (candidate.kind === "warp") {
-      const warp = await withTimeout(warpEnsureConnected(), 25_000, "warp-connect", { ok: false });
-      if (!warp || !warp.ok) {
-        await ses.setProxy({ mode: "direct" });
-        return false;
-      }
     }
     await ses.setProxy({ proxyRules: candidate.rules });
     log("[egress] applied", { id: candidate.id, rules: candidate.rules.replace(/\/\/[^@]*@/, "//***@") });
@@ -1818,7 +1733,7 @@ async function waitForMail(adapter, box, signal, timeoutMs = 150_000) {
   return { code: null, link: null };
 }
 
-async function signInHeadless({ email, mailPromise, codePromise, signal, emit, useWarp = cfg.useWarp, egress = null, timeoutSec = 0 }) {
+async function signInHeadless({ email, mailPromise, codePromise, signal, emit, egress = null, timeoutSec = 0 }) {
   const host = hostWindow();
   if (!host) throw new Error("no host window for sign-in");
 
@@ -1834,11 +1749,6 @@ async function signInHeadless({ email, mailPromise, codePromise, signal, emit, u
     masked = await applyEgress(part, egress);
     egressId = egress.id;
     log("[signin] egress", { id: egressId, masked });
-  } else if (useWarp) {
-    const warp = await withTimeout(warpEnsureConnected(), 25_000, "warp-connect", { ok: false });
-    if (warp && warp.ok) masked = await applyWarpProxy(part);
-    if (masked) egressId = "warp";
-    log("[signin] warp", { ok: !!(warp && warp.ok), masked });
   }
   const view = new WebContentsView({
     webPreferences: {
@@ -2168,19 +2078,14 @@ async function probeWindowSurvival() {
  * One complete signup: mailbox, page sign-in, validation. Used by both the
  * Reset button and the pool warmer, so there is a single code path.
  */
-async function createClaudeAccount({ signal, emit = () => {}, provider = null, allowBypass = true } = {}) {
+async function createClaudeAccount({ signal, emit = () => {}, provider = null } = {}) {
   const t0 = Date.now();
 
-  // Every attempt gets its own egress, ordered by the live scan: a verified
-  // clean address first, unverified next, known-gated last. A refusal on one
-  // address must never cost the user a reset, so the plan is walked in full.
+  // Every attempt gets its own configured egress, ordered by the live scan:
+  // a verified clean address first, unverified next, known-gated last. Direct
+  // is always one of the candidates, so a reset never depends on a tunnel.
   const attempts = Math.max(1, Math.min(6, Number(cfg.signupAttempts) || 3));
-  const { plan, bypassReady } = await egressPlan(signal, { attempts, allowBypass });
-  // A reset should leave from a different address than the last one. Rotating
-  // WARP first is cheap and gives the plan a fresh egress before any mailbox.
-  if (cfg.rotateOnReset && plan.some((p) => p.kind === "warp") && !plan.some((p) => p.kind === "raw")) {
-    await withTimeout(warpRotate(), 45_000, "warp-rotate", { ok: false }).catch(() => {});
-  }
+  const { plan } = await egressPlan(signal, { attempts });
   let box = null;
   let sessionKey = null;
   let lastErr = null;
@@ -2188,7 +2093,6 @@ async function createClaudeAccount({ signal, emit = () => {}, provider = null, a
 
   try {
     const queue = [...plan];
-    let triedRaw = queue.some((c) => c.kind === "raw");
     for (let qi = 0; qi < queue.length; qi += 1) {
       const candidate = queue[qi];
       if (signal?.aborted) throw Object.assign(new Error("cancelled"), { code: "ECANCEL" });
@@ -2211,10 +2115,6 @@ async function createClaudeAccount({ signal, emit = () => {}, provider = null, a
           signal,
           emit,
           egress: candidate,
-          useWarp: candidate.kind === "warp",
-          // The ISP exit sits behind a Cloudflare challenge: give it a short
-          // leash so a stuck challenge cannot stall the whole reset.
-          timeoutSec: candidate.kind === "raw" ? 60 : 0,
         });
         if (sessionKey) break;
         lastErr = new Error("sign-in produced no session");
@@ -2223,17 +2123,10 @@ async function createClaudeAccount({ signal, emit = () => {}, provider = null, a
         if (err?.code === "EGATE") gateSeen += 1;
         log("[create] signin failed", { egress: candidate.id, error: err?.message || String(err) });
         if (err?.code === "ECANCEL" || signal?.aborted) throw err;
-        // The page can look clean while the signup POST is still refused.
-        // A gate on a Cloudflare address escalates to the ISP exit once.
-        if (err?.code === "EGATE" && bypassReady && !triedRaw) {
-          triedRaw = true;
-          queue.push({ id: "raw", label: "Direct (WARP off)", kind: "raw", rules: "" });
-        }
       }
     }
   } finally {
-    // Never leave the machine on the ISP address, whatever happened.
-    if (bypass.active) await warpBypassOff().catch(() => {});
+    // Nothing to restore: this reset never changes the machine's network.
   }
 
   if (!sessionKey) {
@@ -4067,11 +3960,6 @@ async function runReset(opts = {}) {
 
     let account = null;
     let viaVault = false;
-    // A saved account is faster and safer than a bypass attempt, so the ISP
-    // exit is only unlocked when the vault has nothing usable left.
-    const vaultReady = cfg.vaultRotation
-      ? (await vaultCandidates({ cooldownMin: cfg.vaultCooldownMin || 0 }).catch(() => [])).length > 0
-      : false;
     const pool = await readPool();
     if (pool.length) {
       account = pool.shift();
@@ -4082,9 +3970,11 @@ async function runReset(opts = {}) {
       // egress scan first: when every address is gated, go straight to the vault
       // instead of burning mailboxes on a page that will refuse them.
       if (cfg.vaultRotation) {
-        const { scanned, bypassReady } = await egressPlan(signal, { attempts: 1, allowBypass: !vaultReady }).catch(() => ({ scanned: [] }));
-        // Straight to the vault only when there is no untested exit left.
-        if (scanned.length && !scanned.some((row) => row.ok) && !bypassReady) {
+        const { scanned } = await egressPlan(signal, { attempts: 1 }).catch(() => ({ scanned: [] }));
+        // Only an address the provider actually refuses justifies skipping the
+        // signup. An unprobeable probe (curl blocked by a challenge) is not a
+        // gate, and rotating accounts for it made the reset look broken.
+        if (scanned.length && scanned.every((row) => row.gated)) {
           pct(20, "vault", "Signup gated. Rotating a saved account.");
           account = await reviveFromVault({ signal, emit: (e) => emit({ runId: id, ...e }) });
           viaVault = Boolean(account);
@@ -4092,7 +3982,7 @@ async function runReset(opts = {}) {
       }
       if (!account) {
         try {
-          account = await createClaudeAccount({ signal, emit: (e) => emit({ runId: id, ...e }), allowBypass: !vaultReady });
+          account = await createClaudeAccount({ signal, emit: (e) => emit({ runId: id, ...e }) });
         } catch (err) {
           if (err && err.code === "EGATE" && cfg.vaultRotation) {
             log("[reset] signup gated; trying vault", { captured: archived });
@@ -4172,9 +4062,9 @@ async function createPoolEntry() {
 // instead of executing whatever string the renderer sends. Cached once:
 // the ASAR cannot change while the app runs.
 let hookSourceCache = null;
+let hookSourceFailureLogged = false;
 function ownedHookSource() {
-  if (hookSourceCache !== null) return hookSourceCache;
-  hookSourceCache = false;
+  if (hookSourceCache) return hookSourceCache;
   try {
     const src = fs.readFileSync(path.join(__dirname, "preload.js"), "utf8");
     const marker = "var hookCode = `";
@@ -4202,9 +4092,53 @@ function ownedHookSource() {
       }
     }
   } catch (err) {
-    log("[inject] hook source unreadable", { error: String(err?.message || err) });
+    if (!hookSourceFailureLogged) {
+      hookSourceFailureLogged = true;
+      log("[inject] hook source unreadable", { error: String(err?.message || err) });
+    }
   }
   return hookSourceCache;
+}
+
+const HOOK_HEALTH_JS =
+  "!!(window.__formaFetchHooked && window.fetch && window.fetch.__isFormaFetch)";
+
+// Idempotent, re-entrant hook injection. The renderer asks for it on boot and
+// the main process also enforces it on dom-ready / did-finish-load, so a lost
+// renderer message or a page that replaced window.fetch can never leave the
+// bridge dead. Concurrent callers share one attempt per webContents.
+const hookInjections = new WeakMap();
+function ensureHookInjected(wc, why, fallbackSource) {
+  if (!wc || wc.isDestroyed()) return Promise.resolve(false);
+  const running = hookInjections.get(wc);
+  if (running) return running;
+  const task = (async () => {
+    try {
+      const healthy = await wc.executeJavaScript(HOOK_HEALTH_JS, true);
+      if (healthy) return true;
+      const src = ownedHookSource() || fallbackSource;
+      if (typeof src !== "string" || !src.length || src.length > 4_000_000) {
+        log("[inject] no hook source", { why, url: String(wc.getURL() || "").slice(0, 90) });
+        return false;
+      }
+      await wc.executeJavaScript(src, true);
+      const nowHealthy = await wc.executeJavaScript(HOOK_HEALTH_JS, true);
+      log("[inject]", {
+        why,
+        ok: !!nowHealthy,
+        url: String(wc.getURL() || "").slice(0, 90),
+      });
+      return !!nowHealthy;
+    } catch (err) {
+      log("[inject] failed", { why, error: String(err?.message || err) });
+      return false;
+    }
+  })();
+  hookInjections.set(wc, task);
+  task.finally(() => {
+    if (hookInjections.get(wc) === task) hookInjections.delete(wc);
+  });
+  return task;
 }
 
 function registerIpc() {
@@ -4438,33 +4372,13 @@ function registerIpc() {
   // webContents.executeJavaScript always targets the main world.
   ipcMain.on(CH.injectMain, (e, code) => {
     try {
-      // Prefer the hook copy owned by this module over the renderer-supplied
-      // string; the payload is only a fallback for packaging-layout changes.
-      const owned = ownedHookSource();
-      const src = owned || code;
-      if (!owned) {
-        log("[inject] FALLBACK to renderer-supplied payload", {
-          len: typeof code === "string" ? code.length : 0,
-        });
-      }
-      if (typeof src !== "string" || !src.length || src.length > 4_000_000) {
-        log("[inject] rejected payload", { type: typeof src, len: src ? String(src).length : 0 });
-        return;
-      }
       const wc = e.sender;
       if (!wc || wc.isDestroyed()) return;
-      Promise.resolve(wc.executeJavaScript(src, true))
-        .then(() => {
-          if (wc.isDestroyed()) return;
-          const probe =
-            "({ok:true,hooked:!!window.__formaFetchHooked,isForma:!!(window.fetch&&window.fetch.__isFormaFetch)})";
-          return Promise.resolve(wc.executeJavaScript(probe, true))
-            .then((out) => {
-              if (!wc.isDestroyed()) log("[inject] result", { url: String(wc.getURL() || "").slice(0, 90), out: out || null });
-            })
-            .catch(() => {});
-        })
-        .catch((err) => log("[inject] failed", { message: String(err?.message || err) }));
+      // Prefer the hook copy owned by this module over the renderer-supplied
+      // string; the payload is only a fallback for packaging-layout changes.
+      const fallback = !ownedHookSource() && typeof code === "string" && code.length ? code : null;
+      if (fallback) log("[inject] FALLBACK to renderer-supplied payload", { len: fallback.length });
+      ensureHookInjected(wc, fallback ? "renderer-fallback" : "renderer", fallback).catch(() => {});
     } catch (err) {
       log("[inject] threw", { message: String(err?.message || err) });
     }
@@ -4820,6 +4734,32 @@ function boot() {
   };
   log("boot", { version: app.getVersion(), root: rootDir });
   registerIpc();
+
+  // Keep the main-world fetch hook installed across reloads. Relying only on a
+  // renderer IPC message made the bridge fail whenever that message raced page
+  // load; this path is independent of the overlay and idempotent.
+  const isClaudePage = (url) =>
+    /^https:\/\/([a-z0-9-]+\.)?claude\.(ai|com)(?:\/|$)/i.test(String(url || ""));
+  const injectIfClaude = (wc, why) => {
+    try {
+      if (wc && !wc.isDestroyed() && isClaudePage(wc.getURL())) {
+        ensureHookInjected(wc, why).catch(() => {});
+      }
+    } catch {}
+  };
+  app.on("web-contents-created", (_event, wc) => {
+    try {
+      wc.on("dom-ready", () => injectIfClaude(wc, "dom-ready"));
+      wc.on("did-finish-load", () => injectIfClaude(wc, "did-finish-load"));
+      wc.on("did-navigate", () => injectIfClaude(wc, "did-navigate"));
+    } catch {}
+  });
+  app.whenReady().then(() => {
+    try {
+      for (const wc of webContents.getAllWebContents()) injectIfClaude(wc, "boot");
+    } catch {}
+  });
+
   app.whenReady().then(() => {
     // Refresh indexed folders in the background (at most once every 6 hours).
     setTimeout(() => {

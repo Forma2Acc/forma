@@ -1,0 +1,12 @@
+node_modules/
+.keys/
+.data/
+dist/
+build/
+*.zip
+*.exe
+*.asar
+*.log
+.env
+.env.*
+!.env.example

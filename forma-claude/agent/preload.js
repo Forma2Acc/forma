@@ -92,9 +92,27 @@
   var RING_C = 2 * Math.PI * RING_R;
 
   function installFetchHook() {
-    if (!webFrame || typeof webFrame.executeJavaScript !== "function") return;
+    // The bridge reply channel is independent of webFrame. Registering it must
+    // never be skipped: in some Electron builds webFrame is unavailable or
+    // stripped in the sandbox, and coupling the two used to disable every
+    // local-chat and agent call while the page hook still looked healthy.
+    if (window.__formaBridgeInstalled) return;
+    window.__formaBridgeInstalled = true;
+
+    window.addEventListener("message", function (ev) {
+      var data = ev && ev.data;
+      if (!data || !data.__formaBridgeRepair) return;
+      try {
+        ipc.invoke(CH.clientLog, "[bridge] timeout, re-injecting hook", {
+          action: String(data.action || ""),
+          at: Date.now(),
+        }).catch(function () {});
+      } catch {}
+      try { ipc.send(CH.injectMain, ""); } catch {}
+    });
+
     window.addEventListener("message", async function (ev) {
-      if (ev.source !== window || !ev.data || !ev.data.__formaBridgeReq) return;
+      if (!ev.data || !ev.data.__formaBridgeReq) return;
       var req = ev.data;
       var result = null;
       try {
@@ -122,8 +140,9 @@
     });
 
     var hookCode = `(() => {
-      if (window.__formaFetchHooked) return;
+      if (window.__formaFetchHooked && window.fetch && window.fetch.__isFormaFetch) return;
       window.__formaFetchHooked = true;
+      window.__formaHookAt = Date.now();
       const origFetch = window.fetch.bind(window);
       const FENCE = String.fromCharCode(96).repeat(3);
       const TOOL_MARKER = FENCE + "forma-tool";
@@ -255,16 +274,23 @@
         }
         return { name, target, codePreview, linesCount, charsCount };
       }
-      let seq = 0;
-      const pending = new Map();
-      window.addEventListener("message", (ev) => {
-        if (ev.source !== window || !ev.data || !ev.data.__formaBridgeRes) return;
-        const cb = pending.get(ev.data.__formaBridgeRes);
-        if (cb) {
-          pending.delete(ev.data.__formaBridgeRes);
-          cb(ev.data.result);
-        }
-      });
+      let seq = Number(window.__formaBridgeSeq) || 0;
+      // A re-injection after the page replaced fetch must not stack response
+      // listeners. One dispatcher stays installed and always reads the current
+      // pending map.
+      const pending = (window.__formaBridgePending = window.__formaBridgePending || new Map());
+      if (!window.__formaBridgeOnResponse) {
+        window.__formaBridgeOnResponse = true;
+        window.addEventListener("message", (ev) => {
+          if (!ev.data || !ev.data.__formaBridgeRes) return;
+          const map = window.__formaBridgePending;
+          const cb = map && map.get(ev.data.__formaBridgeRes);
+          if (cb) {
+            map.delete(ev.data.__formaBridgeRes);
+            cb(ev.data.result);
+          }
+        });
+      }
       // --- refusal recovery -----------------------------------------------------
   // Claude's own policy states it has no local machine access, so a reply can
   // refuse even though the bridge is attached. When that happens without any
@@ -315,8 +341,25 @@
 
   function bridge(action, payload, timeoutMs = 4000) {
         return new Promise((resolve) => {
-          const id = "fb_" + (++seq) + "_" + Date.now();
-          const timer = setTimeout(() => { pending.delete(id); resolve(null); }, timeoutMs);
+          seq += 1;
+          window.__formaBridgeSeq = seq;
+          const id = "fb_" + seq + "_" + Date.now();
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            // The hook is alive (it posted the request) but the host did not
+            // answer. Ask the preload to re-inject and log it, so a broken
+            // bridge is visible instead of looking like an empty result.
+            try {
+              window.postMessage({ __formaBridgeRepair: true, action, timeoutMs }, "*");
+            } catch {}
+            // Tool execution has a visible failure path; return an explicit
+            // error so the turn reports it instead of silently doing nothing.
+            if (action === "agentExec") {
+              resolve({ ok: false, error: "Forma bridge timeout after " + timeoutMs + " ms", bridgeTimeout: true });
+            } else {
+              resolve(null);
+            }
+          }, timeoutMs);
           pending.set(id, (res) => { clearTimeout(timer); resolve(res); });
           window.postMessage({ __formaBridgeReq: id, action, payload }, "*");
         });
@@ -586,6 +629,7 @@
       }
 
       const bardAliasToCanonical = new Map();
+      const bardAliasOrg = new Map();
       const bardCanonicalToOld = new Map();
       const bardConvState = new Map();
       const bardSyntheticUserIds = new Set();
@@ -737,7 +781,7 @@
       let captureTimer = null;
       const kickCapture = () => {
         if (captureTimer) clearTimeout(captureTimer);
-        captureTimer = setTimeout(() => { bridge("captureNow"); }, 4500);
+        captureTimer = setTimeout(() => { bridge("captureNow", null, 180000); }, 4500);
       };
       setTimeout(() => {
         if (!listSeen) window.dispatchEvent(new Event("focus"));
@@ -771,6 +815,104 @@
       const savedConvCache = new Map();
       const sentHeaderConvs = new Set();
       const sentArchivedCtxConvs = new Set();
+      let aliasReverseCache = null;
+      let aliasReverseAt = 0;
+
+      // A cloned chat keeps the old archived UUID as its visible route. If the
+      // native app navigates to the server UUID instead, resolve it back to the
+      // archived root so both halves of the conversation still render.
+      async function aliasRootFor(uuid) {
+        const lower = String(uuid || "").toLowerCase();
+        if (!lower) return null;
+        if (!aliasReverseCache || Date.now() - aliasReverseAt > 60000) {
+          try {
+            const all = await bridge("getAlias", { orgUuid: "*", oldUuid: "*" }, 4000);
+            const map = new Map();
+            const rb = all && all.rootByTarget;
+            if (rb) {
+              for (const k of Object.keys(rb)) map.set(String(k).toLowerCase(), String(rb[k]).toLowerCase());
+            }
+            aliasReverseCache = map;
+            aliasReverseAt = Date.now();
+          } catch {
+            if (!aliasReverseCache) aliasReverseCache = new Map();
+          }
+        }
+        let cur = lower;
+        const seen = new Set();
+        while (cur && !seen.has(cur)) {
+          seen.add(cur);
+          const parent = aliasReverseCache.get(cur);
+          if (!parent || parent === cur) break;
+          cur = parent;
+        }
+        return cur === lower ? null : cur;
+      }
+
+      // Exact org first, then the same conversation under another account.
+      // Adopting the global target for the active org stops a send from
+      // forking a fresh clone every time the account changes.
+      async function aliasFor(orgUuid, oldUuid) {
+        let al = null;
+        try {
+          al = await bridge("getAlias", { orgUuid, oldUuid }, 5000);
+        } catch {}
+        if (al && al.newUuid) return al;
+        try {
+          al = await bridge("getAlias", { orgUuid: "*", oldUuid }, 5000);
+        } catch {}
+        if (al && al.newUuid) {
+          // A clone made in another account lives in that account's org. It is
+          // still useful as local transcript context, but it is not reachable
+          // here and must not be adopted as this org's live route.
+          if (orgUuid && al.orgUuid && String(al.orgUuid) !== String(orgUuid)) {
+            return { ...al, foreign: true };
+          }
+          if (orgUuid) {
+            try {
+              await bridge("setAlias", { orgUuid, oldUuid, newUuid: al.newUuid }, 5000);
+              aliasReverseCache = null;
+            } catch {}
+          }
+          return al;
+        }
+        return null;
+      }
+
+      // Build one conversation from the archived half plus the live server
+      // half. Used by the Bard read/timeline paths, where returning only the
+      // server conversation would leave the old route looking empty.
+      async function loadMergedConv(anchorUuid, liveUuid, orgUuid, displayUuid, allowLive) {
+        const outUuid = displayUuid || anchorUuid;
+        let saved = savedConvCache.get(anchorUuid) || null;
+        try {
+          saved = (await bridge("get", anchorUuid, 8000)) || saved;
+        } catch {}
+        let live = liveUuid ? (savedConvCache.get(liveUuid) || null) : null;
+        if (!live && liveUuid && liveUuid !== anchorUuid) {
+          try { live = (await bridge("get", liveUuid, 5000)) || null; } catch {}
+        }
+        if (allowLive !== false && liveUuid && orgUuid && liveUuid !== anchorUuid) {
+          try {
+            const r = await origFetch(
+              "/api/organizations/" + orgUuid + "/chat_conversations/" + liveUuid + "?tree=True&rendering_mode=messages&render_all_tools=true",
+              { credentials: "include" }
+            );
+            if (r.ok) {
+              const j = await r.json();
+              if (j && j.uuid) {
+                live = j;
+                savedConvCache.set(liveUuid, j);
+                bridge("save", j);
+              }
+            }
+          } catch {}
+        }
+        if (saved && live) return mergeSavedAndLiveConv(saved, live, outUuid, orgUuid);
+        if (saved) return normalizeArchivedConv(saved, outUuid, orgUuid);
+        if (live) return normalizeArchivedConv(live, outUuid, orgUuid);
+        return null;
+      }
       const LIVE_UUID_TTL_MS = 10 * 60 * 1000;
       const liveUuids = new Map();
       const deletedSessionUuids = new Set();
@@ -1395,9 +1537,9 @@
           const curOrg = await findCurrentOrgUuid(orgUuid);
           let aliasPre = null;
           try {
-            aliasPre = await bridge("getAlias", { orgUuid: curOrg, oldUuid: uuid });
+            aliasPre = await aliasFor(curOrg, uuid);
             if (!aliasPre && curOrg !== orgUuid) {
-              aliasPre = await bridge("getAlias", { orgUuid, oldUuid: uuid });
+              aliasPre = await aliasFor(orgUuid, uuid);
             }
           } catch {}
 
@@ -1505,7 +1647,7 @@
           try {
             const curOrg = await findCurrentOrgUuid(orgUuid);
             targetPath = pathname.replace(orgUuid, curOrg);
-            const alias = await bridge("getAlias", { orgUuid: curOrg, oldUuid: uuid });
+            const alias = await aliasFor(curOrg, uuid);
             if (alias && alias.newUuid) targetPath = targetPath.replace(uuid, alias.newUuid);
           } catch {}
           const res = await origFetch(targetPath, reqOpts);
@@ -1544,7 +1686,7 @@
           try {
             const curOrg = await findCurrentOrgUuid(orgUuid);
             targetPath = pathname.replace(orgUuid, curOrg);
-            const alias = await bridge("getAlias", { orgUuid: curOrg, oldUuid: uuid });
+            const alias = await aliasFor(curOrg, uuid);
             if (alias && alias.newUuid) targetPath = targetPath.replace(uuid, alias.newUuid);
           } catch {}
           const res = await origFetch(targetPath, reqOpts);
@@ -1625,7 +1767,7 @@
                   try {
                     while (!(await reader.read()).done) {}
                   } catch {}
-                  bridge("captureNow");
+                  bridge("captureNow", null, 180000);
                 })();
                 return response;
               }
@@ -1832,8 +1974,8 @@
           const sendWithAlias = async () => {
             const cloneAndSend = async (targetOrg) => {
               // Idempotency guard: re-check persisted alias before creating a new conversation
-              const existingAlias = await bridge("getAlias", { orgUuid: targetOrg, oldUuid }).catch(() => null);
-              let newUuid = existingAlias && existingAlias.newUuid ? existingAlias.newUuid : null;
+              const existingAlias = await aliasFor(targetOrg, oldUuid).catch(() => null);
+              let newUuid = existingAlias && existingAlias.newUuid && !existingAlias.foreign ? existingAlias.newUuid : null;
               let saved = await bridge("get", oldUuid);
               if (!saved || (!(saved.chat_messages && saved.chat_messages.length) && !(saved.messages && saved.messages.length))) {
                 saved = savedConvCache.get(oldUuid) || saved;
@@ -1888,7 +2030,7 @@
               sentHeaderConvs.add(oldUuid);
               if (ctxBlock) sentArchivedCtxConvs.add(newUuid);
               bridge("log", { msg: "[fetch-hook] clone-send", data: { oldUuid, newUuid, savedMsgs: (saved?.chat_messages || saved?.messages || []).length, ctxLen: ctxBlock.length } });
-              delete b2.parent_message_uuid;
+              b2.parent_message_uuid = ROOT_MSG_UUID;
               curInit.body = JSON.stringify(b2);
               let cloneRes = await origFetch(activeUrl, curInit);
               if ((cloneRes.status === 400 || cloneRes.status === 403 || cloneRes.status === 422) && b2.model) {
@@ -1902,8 +2044,9 @@
 
             let alias = null;
             try {
-              alias = await bridge("getAlias", { orgUuid: activeOrgUuid, oldUuid });
+              alias = await aliasFor(activeOrgUuid, oldUuid);
             } catch {}
+            if (alias && alias.foreign) alias = null;
 
             if (alias && alias.newUuid) {
               activeConvUuid = alias.newUuid;
@@ -2665,7 +2808,7 @@
                   }
                 } catch {}
                 try { controller.close(); } catch {}
-                bridge("captureNow");
+                bridge("captureNow", null, 180000);
               }
             },
             cancel() {
@@ -2737,18 +2880,12 @@
           };
 
           const checkBardRateLimitText = (status, textSnippet) => {
-            if (status === 429) {
-              bridge("onRateLimited", { status: 429, detail: String(textSnippet || "").slice(0, 300) });
-              return true;
-            }
-            if (/rate_limit|resource_exhausted|MESSAGE_LIMIT_STATUS_LIMITED|exceeded your|usage limit/i.test(String(textSnippet || ""))) {
-              bridge("onRateLimited", { status: status || 429, detail: String(textSnippet || "").slice(0, 300) });
-              return true;
-            }
-            return false;
+            if (status === 429) return true;
+            return /rate_limit|resource_exhausted|MESSAGE_LIMIT_STATUS_LIMITED|exceeded your|usage limit/i.test(String(textSnippet || ""));
           };
 
-          const rebuildPerformBytes = (baseRootFields, targetConvUuid, promptText, modelId, optUserId, optAssistId, optParentId, seqNum, dropParent) => {
+          const rebuildPerformBytes = (baseRootFields, targetConvUuid, promptText, modelId, optUserId, optAssistId, optParentId, seqNum, dropParent, opts) => {
+            const o = opts || {};
             let rootF = baseRootFields.map((f) => ({ ...f }));
             const ctxF = pbGetLast(rootF, 1);
             if (ctxF) {
@@ -2756,11 +2893,17 @@
               const sessF = pbGetLast(cSub, 1);
               if (sessF) {
                 let sSub = pbDecodeFields(sessF.data);
+                // A brand-new conversation must carry its own session identity:
+                // reusing the archived conversation's session UUID together with
+                // a high sequence is what the server rejects as a modified
+                // request ("failed_precondition"). Native first sends use a new
+                // session id, sequence 1 and the root parent.
+                if (o.freshSessionId) sSub = pbReplaceTag(sSub, 1, pbStr(1, o.freshSessionId));
                 if (seqNum !== null && seqNum !== undefined) sSub = pbReplaceTag(sSub, 2, pbVar(2, seqNum));
                 cSub = pbReplaceTag(cSub, 1, pbMsg(1, sSub));
               }
               if (targetConvUuid) cSub = pbReplaceTag(cSub, 2, pbStr(2, targetConvUuid));
-              if (optUserId || optAssistId) {
+              if (optUserId || optAssistId || o.freshSessionId) {
                 const nonce = new Uint8Array(32);
                 crypto.getRandomValues(nonce);
                 cSub = pbReplaceTag(cSub, 15, pbBytes(15, nonce));
@@ -2773,7 +2916,7 @@
               if (optUserId) mSub = pbReplaceTag(mSub, 1, pbStr(1, optUserId));
               if (optAssistId) mSub = pbReplaceTag(mSub, 2, pbStr(2, optAssistId));
               if (promptText !== undefined && promptText !== null) mSub = pbReplaceTag(mSub, 3, pbStr(3, promptText));
-              if (dropParent) mSub = pbReplaceTag(mSub, 5, null);
+              if (dropParent) mSub = pbReplaceTag(mSub, 5, pbStr(5, ROOT_MSG_UUID));
               else if (optParentId) mSub = pbReplaceTag(mSub, 5, pbStr(5, optParentId));
               if (modelId !== undefined) {
                 const stF = pbGetLast(mSub, 7);
@@ -2808,14 +2951,18 @@
             if (!isSendMsg) {
               const activeOrgUuid = await findCurrentOrgUuid(null);
               let aliasUuid = oldUuid ? bardAliasToCanonical.get(oldUuid) : null;
+              if (aliasUuid && oldUuid && activeOrgUuid && bardAliasOrg.get(oldUuid) && String(bardAliasOrg.get(oldUuid)) !== String(activeOrgUuid)) {
+                aliasUuid = null;
+              }
               if (!aliasUuid && oldUuid && activeOrgUuid) {
                 try {
-                  const al = await bridge("getAlias", { orgUuid: activeOrgUuid, oldUuid });
-                  if (al && al.newUuid) aliasUuid = al.newUuid;
+                  const al = await aliasFor(activeOrgUuid, oldUuid);
+                  if (al && al.newUuid && !al.foreign) aliasUuid = al.newUuid;
                 } catch {}
               }
               if (aliasUuid && oldUuid) {
                 bardAliasToCanonical.set(oldUuid, aliasUuid);
+                bardAliasOrg.set(oldUuid, activeOrgUuid || "");
                 bardCanonicalToOld.set(aliasUuid, oldUuid);
               }
               const sendHdrs = bardCopyHeaders(curInit.headers, "application/proto");
@@ -2864,14 +3011,28 @@
 
             const activeOrgUuid = await findCurrentOrgUuid(null);
             let aliasUuid = oldUuid ? bardAliasToCanonical.get(oldUuid) : null;
+            let aliasForeign = false;
+            // The in-memory alias cache is keyed by the archived UUID only, so a
+            // clone made under a previous account must not be reused here.
+            if (aliasUuid && oldUuid && activeOrgUuid && bardAliasOrg.get(oldUuid) && String(bardAliasOrg.get(oldUuid)) !== String(activeOrgUuid)) {
+              aliasUuid = null;
+            }
             if (!aliasUuid && oldUuid && activeOrgUuid) {
               try {
-                const al = await bridge("getAlias", { orgUuid: activeOrgUuid, oldUuid });
-                if (al && al.newUuid) aliasUuid = al.newUuid;
+                const al = await aliasFor(activeOrgUuid, oldUuid);
+                if (al && al.newUuid) {
+                  aliasUuid = al.newUuid;
+                  aliasForeign = Boolean(al.foreign);
+                }
               } catch {}
             }
+            // A clone that lives in another organization is still useful as local
+            // transcript context, but it is not reachable from this account.
+            // Sending to that UUID here used to answer 404 and leave the turn stuck.
+            if (aliasForeign) aliasUuid = null;
             if (aliasUuid && oldUuid) {
               bardAliasToCanonical.set(oldUuid, aliasUuid);
+              bardAliasOrg.set(oldUuid, activeOrgUuid || "");
               bardCanonicalToOld.set(aliasUuid, oldUuid);
             }
 
@@ -2920,8 +3081,10 @@
             const origModelField = origStField ? pbGetLast(pbDecodeFields(origStField.data), 2) : null;
             const initialModel = forcedModel || (origModelField ? pbReadStr(origModelField) : undefined);
 
-            const postPerform = async (targetUuid, promptStr, modelId, dropParent) => {
-              const payload = rebuildPerformBytes(rootFields, targetUuid, promptStr, modelId, null, null, null, existingState.lastSeq, dropParent);
+            const postPerform = async (targetUuid, promptStr, modelId, dropParent, opts) => {
+              const o = opts || {};
+              const seq = Number.isFinite(o.seq) ? Number(o.seq) : existingState.lastSeq;
+              const payload = rebuildPerformBytes(rootFields, targetUuid, promptStr, modelId, null, null, null, seq, dropParent, o);
               return origFetch(pathname, {
                 method: "POST",
                 credentials: curInit.credentials || "include",
@@ -2930,6 +3093,10 @@
                 signal: curInit.signal,
               });
             };
+
+            // Server codes that mean "this conversation target is not usable":
+            // 400 failed_precondition, 404 missing, 409/410 stale, 422 invalid.
+            const CLONE_CODES = { 400: 1, 404: 1, 409: 1, 410: 1, 422: 1 };
 
             let res = await postPerform(activeConvUuid, finalPrompt, initialModel, false);
             if (!res.ok && forcedModel && (res.status === 400 || res.status === 403 || res.status === 422)) {
@@ -2943,30 +3110,10 @@
               }
             }
 
-            if (!res.ok && !aliasUuid && oldUuid && !isToolResult) {
+            if (!res.ok && oldUuid && !isToolResult && CLONE_CODES[res.status]) {
               const errPeek = await res.clone().text().catch(() => "");
               const saved = (await bridge("get", oldUuid, 5000)) || savedConvCache.get(oldUuid);
-              if (saved && (res.status === 400 || res.status === 403 || res.status === 404 || res.status === 410 || /not_found/i.test(errPeek))) {
-                const newUuid = crypto.randomUUID();
-                if (activeOrgUuid) {
-                  try {
-                    await origFetch("/api/organizations/" + activeOrgUuid + "/chat_conversations", {
-                      method: "POST",
-                      credentials: "include",
-                      headers: { "content-type": "application/json" },
-                      body: JSON.stringify({ uuid: newUuid, name: saved?.name && saved.name !== "Untitled" ? saved.name : "Continued chat" }),
-                    });
-                  } catch {}
-                  await bridge("setAlias", { orgUuid: activeOrgUuid, oldUuid, newUuid }).catch(() => {});
-                }
-                aliasUuid = newUuid;
-                activeConvUuid = newUuid;
-                bardAliasToCanonical.set(oldUuid, newUuid);
-                bardCanonicalToOld.set(newUuid, oldUuid);
-                existingState.activeConvUuid = newUuid;
-                bardConvState.set(newUuid, existingState);
-                sentArchivedCtxConvs.add(newUuid);
-
+              if (saved && (CLONE_CODES[res.status] || /not_found/i.test(errPeek))) {
                 const ctxBlock = bardArchivedCtx(saved, null);
                 const cleanUser = stripFormaInjected(rawPrompt);
                 const hdr = agentCtx && agentCtx.header ? agentCtx.header + "\\n\\n" : "";
@@ -2974,12 +3121,78 @@
                 const clonePrompt = ctxBlock
                   ? hdr + "[FORMA_CONTEXT]\\nPrior conversation transcript:\\n" + ctxBlock + "\\n[/FORMA_CONTEXT]\\n\\n" + cleanUser
                   : hdr + cleanUser;
-                bridge("log", { msg: "[bard] clone-send", data: { oldUuid, newUuid, ctxLen: ctxBlock.length } });
-                res = await postPerform(newUuid, clonePrompt, existingState.forcedModel || initialModel, true);
+                const cloneModel = existingState.forcedModel || initialModel;
+                const convName = saved?.name && saved.name !== "Untitled" ? saved.name : "Continued chat";
+
+                // A clone is a *new* conversation, so it must look exactly like a
+                // native first message: fresh session id, sequence 1 and the root
+                // parent. Reusing the old session/sequence made the server reject
+                // the request with 400 failed_precondition.
+                let newUuid = crypto.randomUUID();
+                bridge("log", {
+                  msg: "[bard] clone-send",
+                  data: { oldUuid, newUuid, prevAlias: aliasUuid || null, ctxLen: ctxBlock.length, seq: 1, parent: "root" },
+                });
+                let cloneRes = await postPerform(newUuid, clonePrompt, cloneModel, true, {
+                  seq: 1,
+                  freshSessionId: crypto.randomUUID(),
+                });
+
+                if (!cloneRes.ok && CLONE_CODES[cloneRes.status]) {
+                  // Native can also materialise the row first. Try that shape
+                  // once, with the server-returned id when it differs.
+                  let target = crypto.randomUUID();
+                  try {
+                    const mk = await origFetch("/api/organizations/" + activeOrgUuid + "/chat_conversations", {
+                      method: "POST",
+                      credentials: "include",
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify({ uuid: target, name: convName }),
+                    });
+                    if (mk.ok) {
+                      const j = await mk.clone().json().catch(() => null);
+                      if (j && j.uuid) target = String(j.uuid);
+                    }
+                  } catch {}
+                  bridge("log", { msg: "[bard] clone-created", data: { oldUuid, newUuid: target, from: newUuid } });
+                  const retry = await postPerform(target, clonePrompt, cloneModel, true, {
+                    seq: 1,
+                    freshSessionId: crypto.randomUUID(),
+                  });
+                  newUuid = target;
+                  cloneRes = retry;
+                }
+
+                if (!cloneRes.ok && CLONE_CODES[cloneRes.status]) {
+                  // Last resort: a clean UUID with no prior server state at all.
+                  const target = crypto.randomUUID();
+                  bridge("log", { msg: "[bard] clone-retry", data: { oldUuid, newUuid: target, status: cloneRes.status } });
+                  cloneRes = await postPerform(target, clonePrompt, cloneModel, true, {
+                    seq: 1,
+                    freshSessionId: crypto.randomUUID(),
+                  });
+                  newUuid = target;
+                }
+
+                res = cloneRes;
                 if (res.ok) {
+                  aliasUuid = newUuid;
+                  activeConvUuid = newUuid;
+                  bardAliasToCanonical.set(oldUuid, newUuid);
+                  bardAliasOrg.set(oldUuid, activeOrgUuid || "");
+                  bardCanonicalToOld.set(newUuid, oldUuid);
+                  existingState.activeConvUuid = newUuid;
+                  existingState.lastSeq = 1;
+                  existingState.knownServerIds = new Set();
+                  sentArchivedCtxConvs.add(newUuid);
+                  bardConvState.set(newUuid, existingState);
+                  if (activeOrgUuid) bridge("setAlias", { orgUuid: activeOrgUuid, oldUuid, newUuid }).catch(() => {});
                   try {
                     window.dispatchEvent(new CustomEvent("forma:bard-alias", { detail: { oldUuid, newUuid } }));
                   } catch {}
+                  bridge("log", { msg: "[bard] clone-ok", data: { oldUuid, newUuid } });
+                } else {
+                  bridge("log", { msg: "[bard] clone-fail", data: { oldUuid, newUuid, status: res.status } });
                 }
               }
             }
@@ -3005,13 +3218,47 @@
             const oldUuid = pbReadStr(pbGetLast(reqFields, 1));
             const activeOrgUuid = await findCurrentOrgUuid(null);
             let aliasUuid = oldUuid ? bardAliasToCanonical.get(oldUuid) : null;
+            let aliasForeign = false;
             if (!aliasUuid && oldUuid && activeOrgUuid) {
               try {
-                const al = await bridge("getAlias", { orgUuid: activeOrgUuid, oldUuid });
-                if (al && al.newUuid) aliasUuid = al.newUuid;
+                const al = await aliasFor(activeOrgUuid, oldUuid);
+                if (al && al.newUuid) {
+                  aliasUuid = al.newUuid;
+                  aliasForeign = Boolean(al.foreign);
+                }
               } catch {}
             }
-            const sendBytes = aliasUuid && aliasUuid !== oldUuid
+            // An aliased chat must answer under the archived UUID. Returning the
+            // live server conversation here hands React a different UUID and
+            // leaves the old route blank after a switch or reload.
+            if (oldUuid && aliasUuid && aliasUuid !== oldUuid) {
+              const merged = await loadMergedConv(oldUuid, aliasUuid, activeOrgUuid, oldUuid, !aliasForeign);
+              if (merged) {
+                const synthRead = bardBuildReadConversationResponseBytes(merged, oldUuid, activeOrgUuid);
+                bridge("log", { msg: "[bard] read-merged", data: { oldUuid, newUuid: aliasUuid, msgs: merged.chat_messages.length, bytes: synthRead.length } });
+                return new Response(synthRead, {
+                  status: 200,
+                  statusText: "OK",
+                  headers: { "content-type": "application/proto" },
+                });
+              }
+            }
+            if (oldUuid) {
+              const rootUuid = await aliasRootFor(oldUuid);
+              if (rootUuid && rootUuid !== oldUuid) {
+                const merged = await loadMergedConv(rootUuid, oldUuid, activeOrgUuid, oldUuid);
+                if (merged) {
+                  const synthRead = bardBuildReadConversationResponseBytes(merged, oldUuid, activeOrgUuid);
+                  bridge("log", { msg: "[bard] read-merged-root", data: { uuid: oldUuid, root: rootUuid, msgs: merged.chat_messages.length, bytes: synthRead.length } });
+                  return new Response(synthRead, {
+                    status: 200,
+                    statusText: "OK",
+                    headers: { "content-type": "application/proto" },
+                  });
+                }
+              }
+            }
+            const sendBytes = aliasUuid && aliasUuid !== oldUuid && !aliasForeign
               ? pbEncodeFields(pbReplaceTag(reqFields, 1, pbStr(1, aliasUuid)))
               : reqBytes;
             const res = await origFetch(pathname, {
@@ -3049,14 +3296,18 @@
             const oldUuid = pbReadStr(pbGetLast(reqFields, 1));
             const activeOrgUuid = await findCurrentOrgUuid(null);
             let aliasUuid = oldUuid ? bardAliasToCanonical.get(oldUuid) : null;
+            if (aliasUuid && oldUuid && activeOrgUuid && bardAliasOrg.get(oldUuid) && String(bardAliasOrg.get(oldUuid)) !== String(activeOrgUuid)) {
+              aliasUuid = null;
+            }
             if (!aliasUuid && oldUuid && activeOrgUuid) {
               try {
-                const al = await bridge("getAlias", { orgUuid: activeOrgUuid, oldUuid });
-                if (al && al.newUuid) aliasUuid = al.newUuid;
+                const al = await aliasFor(activeOrgUuid, oldUuid);
+                if (al && al.newUuid && !al.foreign) aliasUuid = al.newUuid;
               } catch {}
             }
             if (aliasUuid && oldUuid) {
               bardAliasToCanonical.set(oldUuid, aliasUuid);
+              bardAliasOrg.set(oldUuid, activeOrgUuid || "");
               bardCanonicalToOld.set(aliasUuid, oldUuid);
             }
             const makeStreamInit = (uuidToQuery) => {
@@ -3091,6 +3342,10 @@
             }
 
             const getState = () => (oldUuid && bardConvState.get(oldUuid)) || (aliasUuid && bardConvState.get(aliasUuid)) || null;
+            let reverseRootUuid = null;
+            if (!aliasUuid && oldUuid) {
+              try { reverseRootUuid = await aliasRootFor(oldUuid); } catch {}
+            }
             const trackers = new Map();
             const dgrpToMsg = new Map();
             const msgInfo = new Map();
@@ -3530,11 +3785,12 @@
                               rewrittenBlocks.push(cf);
                             }
 
-                            if (isAliased || updMutated) {
+                            if (isAliased || reverseRootUuid || updMutated) {
                               mutated = true;
                               const newUpd = [];
-                              const savedForSplice = isAliased && isReplaceAll
-                                ? ((oldUuid && ((await bridge("get", oldUuid, 5000)) || savedConvCache.get(oldUuid))) || null)
+                              const spliceAnchor = isAliased ? oldUuid : reverseRootUuid;
+                              const savedForSplice = spliceAnchor && isReplaceAll
+                                ? ((await bridge("get", spliceAnchor, 5000)) || savedConvCache.get(spliceAnchor) || null)
                                 : null;
                               const spliceNorm = savedForSplice ? normalizeArchivedConv(savedForSplice, oldUuid, activeOrgUuid) : null;
                               const spliceMsgs = spliceNorm && Array.isArray(spliceNorm.chat_messages)
@@ -3708,7 +3964,7 @@
                   const st = getState();
                   window.postMessage({ __formaStreamState: { state: "done", chatId: (st && st.activeConvUuid) || oldUuid } }, "*");
                   try { controller.close(); } catch {}
-                  bridge("captureNow");
+                  bridge("captureNow", null, 180000);
                 }
               },
               cancel() {
@@ -3827,24 +4083,30 @@
         }
       } catch {}
     })();`;
+    // The hook MUST run in the page's own JavaScript world. This preload runs
+    // in an isolated world, so webFrame.executeJavaScript would patch a fetch
+    // that the page never uses. Ask the main process instead: it calls
+    // webContents.executeJavaScript, which is always the main world.
+    //
+    // Install locally first so the hook exists before the page's first fetch.
+    // Then ask main only for a health check: it owns a cached copy of the
+    // source, so no reload copies ~190 KB over IPC. If webFrame is unavailable
+    // or the local install cannot start, the full source is handed to main as
+    // a fallback. The hook guards itself, so a double install is a no-op.
     var injectHook = function () {
-      // The hook MUST run in the page's own JavaScript world. This preload runs
-      // in an isolated world, so webFrame.executeJavaScript would patch a fetch
-      // that the page never uses. Ask the main process instead: it calls
-      // webContents.executeJavaScript, which is always the main world.
-      var sentToMain = false;
+      var sentFull = false;
+      try {
+        if (webFrame && typeof webFrame.executeJavaScript === "function") {
+          try { webFrame.executeJavaScript(hookCode).catch(function () {}); } catch { sentFull = true; }
+        } else {
+          sentFull = true;
+        }
+      } catch { sentFull = true; }
       try {
         if (ipc && typeof ipc.send === "function") {
-          ipc.send(CH.injectMain, hookCode);
-          sentToMain = true;
+          ipc.send(CH.injectMain, sentFull ? hookCode : "");
         }
       } catch {}
-      if (webFrame && typeof webFrame.executeJavaScript === "function") {
-        // Harmless second path: the hook guards itself with __formaFetchHooked,
-        // so it can never install twice in the same world.
-        try { webFrame.executeJavaScript(hookCode).catch(function () {}); } catch {}
-      }
-      if (!sentToMain) return;
     };
     injectHook();
     if (typeof window !== "undefined" && window.addEventListener) {
@@ -5948,14 +6210,6 @@ body.forma-hide-todos .forma-todo-card { display: none !important; }
     sw.appendChild(h("span", null, "Switch automatically"));
     row.appendChild(sw);
 
-    var wp = h("label", "fr-check");
-    var wpBox = h("input");
-    wpBox.type = "checkbox";
-    wpBox.id = "fr-warp";
-    wp.appendChild(wpBox);
-    wp.appendChild(h("span", null, "Route signup via Cloudflare WARP"));
-    row.appendChild(wp);
-
     var vr = h("label", "fr-check");
     var vrBox = h("input");
     vrBox.type = "checkbox";
@@ -5965,80 +6219,27 @@ body.forma-hide-todos .forma-todo-card { display: none !important; }
     row.appendChild(vr);
     view.appendChild(row);
 
-    view.appendChild(h("div", "fr-sec", "Egress rotation"));
+    view.appendChild(h("div", "fr-sec", "Connection"));
 
-    var ef = h("div", "fr-field");
-    ef.appendChild(h("label", "fr-label", "Egress sources"));
-    var mode = h("select", "fr-select");
-    mode.id = "fr-egressmode";
-    [
-      ["both", "WARP + proxy pool"],
-      ["warp", "WARP only"],
-      ["pool", "Proxy pool only"],
-      ["direct", "Direct only"],
-    ].forEach(function (pair) {
-      var o = h("option", null, pair[1]);
-      o.value = pair[0];
-      mode.appendChild(o);
-    });
-    ef.appendChild(mode);
-    view.appendChild(ef);
+    view.appendChild(
+      h(
+        "div",
+        "fr-note",
+        "The reset uses your normal internet connection. A proxy below is optional and only used for signup."
+      )
+    );
 
     var pf2 = h("div", "fr-field");
-    pf2.appendChild(h("label", "fr-label", "Proxy pool (one per line: host:port or http://user:pass@host:port)"));
+    pf2.appendChild(h("label", "fr-label", "Optional proxy (one per line: host:port or http://user:pass@host:port)"));
     var poolBox = h("textarea", "fr-input");
     poolBox.id = "fr-proxypool";
-    poolBox.rows = 4;
+    poolBox.rows = 3;
     poolBox.spellcheck = false;
     poolBox.placeholder = "127.0.0.1:8080\nhttp://user:pass@10.0.0.5:3128";
     poolBox.style.resize = "vertical";
     poolBox.style.fontFamily = "ui-monospace, monospace";
     pf2.appendChild(poolBox);
     view.appendChild(pf2);
-
-    var egressRow = h("div", "fr-actions");
-    el.egressInfo = h("div", "fr-note", "Egress: not scanned");
-    egressRow.appendChild(el.egressInfo);
-    var scan = h("button", "fr-btn fr-ghost", "Scan egresses");
-    scan.type = "button";
-    scan.addEventListener("click", async function () {
-      scan.disabled = true;
-      el.egressInfo.textContent = "Egress: scanning...";
-      try {
-        var out = await ipc.invoke(CH.egressScan);
-        var items = (out && out.items) || [];
-        var clean = items.filter(function (i) { return i.ok; }).length;
-        var gated = items.filter(function (i) { return i.gated; }).length;
-        el.egressInfo.textContent = "Egress: " + clean + " clean / " + gated + " gated / " + items.length + " total";
-      } catch (err) {
-        el.egressInfo.textContent = "Egress: scan failed";
-      } finally {
-        scan.disabled = false;
-      }
-    });
-    egressRow.appendChild(scan);
-    view.appendChild(egressRow);
-
-    var warpRow = h("div", "fr-actions");
-    el.warpInfo = h("div", "fr-note", "WARP: checking...");
-    warpRow.appendChild(el.warpInfo);
-    var rotate = h("button", "fr-btn fr-ghost", "Rotate IP");
-    rotate.type = "button";
-    rotate.addEventListener("click", async function () {
-      rotate.disabled = true;
-      el.warpInfo.textContent = "WARP: rotating...";
-      try {
-        var out = await ipc.invoke(CH.warpRotate);
-        el.warpInfo.textContent =
-          "WARP: " + (out && out.after ? out.after : "unavailable") + (out && out.rotated ? " (new IP)" : "");
-      } catch (err) {
-        el.warpInfo.textContent = "WARP: rotate failed";
-      } finally {
-        rotate.disabled = false;
-      }
-    });
-    warpRow.appendChild(rotate);
-    view.appendChild(warpRow);
 
     var save = h("button", "fr-btn fr-primary", "Save");
     save.type = "button";
@@ -6337,48 +6538,10 @@ body.forma-hide-todos .forma-todo-card { display: none !important; }
     q("fr-keep").value = c.keepHistory || 0;
     q("fr-autocapture").checked = c.autoCapture !== false;
     q("fr-autoswitch").checked = c.autoSwitch !== false;
-    var wp = q("fr-warp");
-    if (wp) wp.checked = c.useWarp !== false;
     var vr = q("fr-vault");
     if (vr) vr.checked = c.vaultRotation !== false;
-    var mode = q("fr-egressmode");
-    if (mode) mode.value = c.egressMode || "both";
     var poolBox = q("fr-proxypool");
     if (poolBox) poolBox.value = (c.proxyPool || []).join("\n");
-    if (el.egressInfo) {
-      ipc
-        .invoke(CH.egressList)
-        .then(function (out) {
-          if (!el.egressInfo) return;
-          var items = (out && out.items) || [];
-          var known = items.filter(function (i) { return i.ok !== null; });
-          if (!known.length) {
-            el.egressInfo.textContent = "Egress: not scanned";
-            return;
-          }
-          var clean = items.filter(function (i) { return i.ok; }).length;
-          var gated = items.filter(function (i) { return i.gated; }).length;
-          el.egressInfo.textContent =
-            "Egress: " + clean + " clean / " + gated + " gated" + (out && out.at ? " (cached)" : "");
-        })
-        .catch(function () {
-          if (el.egressInfo) el.egressInfo.textContent = "Egress: unavailable";
-        });
-    }
-    if (el.warpInfo) {
-      el.warpInfo.textContent = "WARP: checking...";
-      ipc
-        .invoke(CH.warp)
-        .then(function (out) {
-          if (!el.warpInfo) return;
-          el.warpInfo.textContent = out && out.available
-            ? "WARP: " + (out.connected ? "connected" : "offline") + (out.ip ? " · " + out.ip : "")
-            : "WARP: not installed";
-        })
-        .catch(function () {
-          if (el.warpInfo) el.warpInfo.textContent = "WARP: unavailable";
-        });
-    }
   }
 
   async function saveSettings() {
@@ -6394,9 +6557,7 @@ body.forma-hide-todos .forma-todo-card { display: none !important; }
       keepHistory: Math.max(0, Math.min(200, Number(q("fr-keep").value) || 0)),
       autoCapture: q("fr-autocapture").checked,
       autoSwitch: q("fr-autoswitch").checked,
-      useWarp: q("fr-warp") ? q("fr-warp").checked : true,
       vaultRotation: q("fr-vault") ? q("fr-vault").checked : true,
-      egressMode: q("fr-egressmode") ? q("fr-egressmode").value : "both",
       proxyPool: (q("fr-proxypool") ? q("fr-proxypool").value : "")
         .split(/\r?\n/)
         .map(function (line) { return line.trim(); })

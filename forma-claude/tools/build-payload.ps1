@@ -1,4 +1,4 @@
-<#
+﻿<#
   Build the Forma Claude payload zip.
 
     powershell -File tools\build-payload.ps1 -Version 2.1.0 `
@@ -58,6 +58,17 @@ foreach ($rel in @("resources\app.asar.bak")) {
 
 Set-Content -Path (Join-Path $stage "version") -Value $Version -NoNewline -Encoding ASCII
 
+# Never ship the builder's install marker: it can carry localPin and a stale
+# version, which would freeze updates on a fresh install. Write a neutral one.
+$stageAsar = Join-Path $stage "resources\app.asar"
+$asarHash = (Get-FileHash -Algorithm SHA256 -Path $stageAsar).Hash.ToLowerInvariant()
+$marker = [ordered]@{
+  version    = $Version
+  asarSha256 = $asarHash
+  installedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+}
+$marker | ConvertTo-Json | Set-Content -Path (Join-Path $stage "resources\.forma-install.json") -Encoding ASCII
+
 # Pin the license public key so the client never trusts a fetched key on first run.
 if (-not $SkipKey) {
   try {
@@ -75,7 +86,11 @@ $zip = Join-Path $outDir $name
 if (Test-Path $zip) { Remove-Item $zip -Force }
 
 Write-Host "  compressing…"
-Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal -Force
+& tar.exe -a -c -f $zip -C $stage .
+if ($LASTEXITCODE -ne 0) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+}
 Remove-Item -Path $stage -Recurse -Force -ErrorAction SilentlyContinue
 
 $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()

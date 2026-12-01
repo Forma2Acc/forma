@@ -5,6 +5,8 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const { EventEmitter } = require('node:events');
 const DOMAIN = 'FORMA-LEASE-v1\n';
+const PINNED_LICENSE_PUBLIC_KEY_PEM = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAyC1FwFLEvqHjY5+bFA/Y/PQuK8T/4pFWUF4TLCKa1Uc=\n-----END PUBLIC KEY-----\n';
+const PINNED_API_ORIGIN = 'https://forma-core-production.up.railway.app';
 
 function defaultSystemTelemetry() {
   try {
@@ -78,7 +80,19 @@ class LicenseClient extends EventEmitter {
     super();
     this.root = root;
     this.safeStorage = safeStorage;
-    this.config = config;
+    this.config = { ...config };
+    if (this.config.publicKey !== PINNED_LICENSE_PUBLIC_KEY_PEM) {
+      console.warn('license public key does not match the pinned key — using pinned key');
+      this.config.publicKey = PINNED_LICENSE_PUBLIC_KEY_PEM;
+    }
+    let pinnedOrigin = '';
+    try {
+      pinnedOrigin = new URL(this.config.apiUrl).origin;
+    } catch {}
+    if (pinnedOrigin !== PINNED_API_ORIGIN) {
+      console.warn('api origin does not match the pinned origin — using pinned origin');
+      this.config.apiUrl = PINNED_API_ORIGIN;
+    }
     this.fetch = fetchImpl;
     this.now = now;
     this.mono = mono;
@@ -193,7 +207,9 @@ class LicenseClient extends EventEmitter {
     try {
       const data = await fs.readFile(path.join(this.root, 'license.dpapi'));
       if (!this.safeStorage.isEncryptionAvailable()) throw Error('Encrypted storage is unavailable.');
-      this.key = await this.safeStorage.decryptString(data);
+      const decrypted = await this.safeStorage.decryptString(data);
+      if (typeof decrypted !== 'string') throw Error('The saved key could not be decrypted. Enter it again.');
+      this.key = decrypted;
     } catch (e) {
       if (e.code !== 'ENOENT') this.set({ status: 'invalid', message: 'The saved key could not be decrypted. Enter it again.' });
     }
@@ -327,7 +343,9 @@ class LicenseClient extends EventEmitter {
           stamp = st.mtimeMs + ':' + st.size;
         if (stamp !== this.storedStamp) {
           if (!this.safeStorage.isEncryptionAvailable()) throw Error('Encrypted storage is locked.');
-          this.key = await this.safeStorage.decryptString(await fs.readFile(file));
+          const decrypted = await this.safeStorage.decryptString(await fs.readFile(file));
+          if (typeof decrypted !== 'string') throw Error('The saved key could not be decrypted.');
+          this.key = decrypted;
           this.storedStamp = stamp;
         }
       } catch (e) {

@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Forma Claude — operations</title>
+<style>
+:root{
+  --bg:#0a0a0b; --panel:#101011; --fg:#ecebe8; --mut:#8a8886; --dim:#5f5d5b;
+  --line:rgba(236,235,232,.12); --line2:rgba(236,235,232,.22); --acc:#c96442;
+  --ok:#6f9f6f; --warn:#b08a4a; --bad:#b4544a;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--fg);font:14px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+.layout{display:grid;grid-template-columns:212px 1fr;height:100vh}
+nav{border-right:1px solid var(--line);padding:22px 14px;display:flex;flex-direction:column;gap:2px}
+.brand{font-size:13px;font-weight:600;letter-spacing:-.01em;padding:0 10px 18px;display:flex;align-items:center;gap:8px}
+.brand i{width:7px;height:7px;border-radius:50%;background:var(--acc);display:block}
+nav button{all:unset;padding:8px 10px;border-radius:6px;font-size:13px;color:var(--mut);cursor:pointer}
+nav button:hover{background:rgba(236,235,232,.05);color:var(--fg)}
+nav button[aria-current="true"]{background:rgba(236,235,232,.08);color:var(--fg)}
+main{padding:34px 38px;overflow:auto}
+h1{margin:0 0 4px;font-size:18px;font-weight:600;letter-spacing:-.015em}
+.sub{margin:0 0 26px;color:var(--dim);font-size:12.5px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:10px;margin-bottom:26px}
+.stat{border:1px solid var(--line);border-radius:9px;padding:14px 15px}
+.stat .k{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--dim);margin-bottom:7px}
+.stat .v{font-size:22px;font-weight:600;letter-spacing:-.02em}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{text-align:left;font-weight:500;color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.06em;
+padding:0 10px 9px;border-bottom:1px solid var(--line)}
+td{padding:9px 10px;border-bottom:1px solid rgba(236,235,232,.05);vertical-align:middle}
+tr:hover td{background:rgba(236,235,232,.02)}
+code{font:11.5px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--mut)}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;border:1px solid var(--line2)}
+.pill.active{color:var(--ok);border-color:rgba(111,159,111,.35)}
+.pill.unused{color:var(--mut)}
+.pill.expired{color:var(--warn);border-color:rgba(176,138,74,.35)}
+.pill.revoked{color:var(--bad);border-color:rgba(180,84,74,.35)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:18px}
+button.act{all:unset;padding:7px 12px;border:1px solid var(--line2);border-radius:7px;font-size:12.5px;cursor:pointer}
+button.act:hover{border-color:rgba(236,235,232,.35)}
+button.act.primary{background:var(--fg);color:#111;border-color:var(--fg);font-weight:600}
+button.act.primary:hover{opacity:.88}
+button.act.danger{color:var(--bad);border-color:rgba(180,84,74,.35)}
+input,select{background:#111;border:1px solid var(--line);border-radius:7px;padding:7px 10px;color:var(--fg);
+font:inherit;font-size:12.5px}
+.empty{padding:44px 0;text-align:center;color:var(--dim);font-size:12.5px}
+.hidden{display:none}
+pre{background:#0e0e0f;border:1px solid var(--line);border-radius:8px;padding:14px;font:11.5px/1.6 ui-monospace,monospace;
+color:var(--mut);overflow:auto;max-height:340px;white-space:pre-wrap;word-break:break-all}
+.feed{font-size:12px;color:var(--mut)}
+.feed div{padding:6px 0;border-bottom:1px solid rgba(236,235,232,.05);display:flex;gap:12px}
+.feed time{color:var(--dim);font-size:11px;min-width:74px}
+</style>
+</head>
+<body>
+<div class="layout">
+<nav>
+  <div class="brand"><i></i>Forma Claude</div>
+  <button data-view="overview" aria-current="true">Overview</button>
+  <button data-view="keys">Keys</button>
+  <button data-view="devices">Devices</button>
+  <button data-view="issue">Issue</button>
+  <button data-view="releases">Releases</button>
+  <button data-view="events">Events</button>
+</nav>
+<main id="main"></main>
+</div>
+<script>
+const ADMIN = location.pathname.replace(/\/+$/,'');
+const CSRF = document.cookie.split('; ').find(c => c.startsWith('forma_admin='))?.split('=')[1] || '';
+
+async function api(path, opts = {}) {
+  const res = await fetch(ADMIN + '/api/' + path, {
+    ...opts,
+    headers: { 'content-type': 'application/json', 'x-forma-csrf': decodeURIComponent(CSRF), ...(opts.headers||{}) },
+  });
+  return res.json();
+}
+
+const main = document.getElementById('main');
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const when = (ms) => ms ? new Date(ms).toISOString().replace('T',' ').slice(0,16) : '—';
+
+function state(rec) {
+  if (rec.revokedAt) return 'revoked';
+  if (rec.expiresAt && rec.expiresAt < Date.now()) return 'expired';
+  if (rec.deviceId) return 'active';
+  return 'unused';
+}
+
+async function viewOverview() {
+  const d = await api('overview');
+  main.innerHTML = `
+    <h1>Overview</h1><p class="sub">Fleet state, last 40 events.</p>
+    <div class="grid">
+      <div class="stat"><div class="k">Total</div><div class="v">${d.total}</div></div>
+      <div class="stat"><div class="k">Active</div><div class="v">${d.active}</div></div>
+      <div class="stat"><div class="k">Unused</div><div class="v">${d.unused}</div></div>
+      <div class="stat"><div class="k">Expired</div><div class="v">${d.expired}</div></div>
+      <div class="stat"><div class="k">Revoked</div><div class="v">${d.revoked}</div></div>
+      <div class="stat"><div class="k">Devices</div><div class="v">${d.devices}</div></div>
+    </div>
+    <h1 style="font-size:14px;margin-bottom:14px">Recent</h1>
+    <div class="feed">${(d.events||[]).map(e =>
+      `<div><time>${when(Date.parse(e.at))}</time><span>${esc(e.kind)}</span></div>`).join('') || '<div>No events.</div>'}</div>`;
+}
+
+async function viewKeys() {
+  const d = await api('licenses?limit=200');
+  main.innerHTML = `
+    <h1>Keys</h1><p class="sub">${d.total} issued. Newest first.</p>
+    <div class="row">
+      <input id="q" placeholder="Filter by batch" style="width:200px">
+      <button class="act" onclick="viewKeys()">Refresh</button>
+    </div>
+    <table><thead><tr><th>Key</th><th>Tier</th><th>Batch</th><th>Status</th><th>Device</th><th>Expires</th><th></th></tr></thead>
+    <tbody>${d.items.map(r => `
+      <tr data-batch="${esc(r.batch)}">
+        <td><code>${esc(r.key.slice(0,26))}…</code></td>
+        <td>${esc(r.tier)}</td>
+        <td><code>${esc(r.batch)}</code></td>
+        <td><span class="pill ${state(r)}">${state(r)}</span></td>
+        <td><code>${r.deviceId ? esc(r.deviceId.slice(0,10)) : '—'}</code></td>
+        <td>${when(r.expiresAt)}</td>
+        <td style="text-align:right">
+          ${r.revokedAt
+            ? `<button class="act" onclick="act('licenses/unrevoke','${r.id}')">Restore</button>`
+            : `<button class="act danger" onclick="act('licenses/revoke','${r.id}')">Revoke</button>`}
+          <button class="act" onclick="act('licenses/unbind','${r.id}')">Unbind</button>
+          <button class="act" onclick="act('licenses/extend','${r.id}',{hours:24})">+24h</button>
+        </td>
+      </tr>`).join('')}</tbody></table>`;
+}
+
+function viewIssue() {
+  main.innerHTML = `
+    <h1>Issue keys</h1><p class="sub">Mints signed FORMA1 keys. Activation starts the clock.</p>
+    <div class="row">
+      <select id="tier"><option>trial</option><option selected>standard</option><option>pro</option></select>
+      <input id="count" type="number" value="10" min="1" max="500" style="width:90px">
+      <input id="batch" placeholder="batch name" style="width:200px">
+      <button class="act primary" onclick="issue()">Mint</button>
+    </div>
+    <pre id="out" class="hidden"></pre>`;
+}
+
+async function issue() {
+  const body = {
+    tier: document.getElementById('tier').value,
+    count: Number(document.getElementById('count').value),
+    batch: document.getElementById('batch').value || ('batch-' + Date.now()),
+  };
+  const d = await api('licenses/issue', { method: 'POST', body: JSON.stringify(body) });
+  const out = document.getElementById('out');
+  out.classList.remove('hidden');
+  out.textContent = d.keys.map(k => k.key).join('\n');
+}
+
+async function act(path, id, extra = {}) {
+  await api(path, { method: 'POST', body: JSON.stringify({ id, ...extra }) });
+  viewKeys();
+}
+
+async function viewEvents() {
+  const d = await api('events');
+  main.innerHTML = `
+    <h1>Events</h1><p class="sub">Server-side audit trail.</p>
+    <div class="feed">${d.events.map(e =>
+      `<div><time>${when(Date.parse(e.at))}</time><span>${esc(e.kind)}</span></div>`).join('')}</div>`;
+}
+
+async function viewDevices() {
+  const d = await api('licenses?limit=500');
+  const byDevice = new Map();
+  for (const r of d.items) {
+    if (!r.deviceId) continue;
+    const row = byDevice.get(r.deviceId) || { id: r.deviceId, keys: [], active: 0, last: 0, tier: '' };
+    row.keys.push(r);
+    if (state(r) === 'active') { row.active += 1; row.tier = r.tier; }
+    row.last = Math.max(row.last, r.lastSeenAt || r.lastLeaseAt || 0);
+    byDevice.set(r.deviceId, row);
+  }
+  const rows = [...byDevice.values()].sort((a, b) => b.last - a.last);
+  main.innerHTML = `
+    <h1>Devices</h1><p class="sub">${rows.length} bound ${rows.length === 1 ? 'device' : 'devices'}. One key per device.</p>
+    ${rows.length ? `<table><thead><tr><th>Device</th><th>Keys</th><th>Active</th><th>Tier</th><th>Last seen</th><th></th></tr></thead>
+    <tbody>${rows.map(r => `
+      <tr>
+        <td><code>${esc(r.id.slice(0, 16))}…</code></td>
+        <td>${r.keys.length}</td>
+        <td>${r.active}</td>
+        <td>${esc(r.tier || '—')}</td>
+        <td>${when(r.last)}</td>
+        <td style="text-align:right"><button class="act danger" onclick="unbindAll('${esc(r.id)}')">Unbind</button></td>
+      </tr>`).join('')}</tbody></table>`
+      : '<div class="empty">No device has activated a key yet.</div>'}`;
+}
+
+async function unbindAll(deviceId) {
+  const d = await api('licenses?limit=500');
+  for (const r of d.items) {
+    if (r.deviceId === deviceId) await act('licenses/unbind', r.id);
+  }
+  viewDevices();
+}
+
+async function viewReleases() {
+  const d = await api('releases');
+  const current = d.envelope ? JSON.parse(d.envelope.payload) : null;
+  main.innerHTML = `
+    <h1>Releases</h1><p class="sub">Signed with the same key the client pins. The updater refuses anything else.</p>
+    ${current ? `<table><thead><tr><th>Version</th><th>Published</th><th>Assets</th><th>SHA-256</th></tr></thead>
+      <tbody><tr><td>${esc(current.version)}</td><td>${when(current.publishedAt)}</td>
+      <td>${current.assets.map(a => `<code>${esc(a.url.split('/').pop())}</code>`).join('<br>')}</td>
+      <td><code>${esc(current.assets[0]?.sha256?.slice(0, 16) || '—')}…</code></td></tr></tbody></table>`
+      : '<div class="empty">No release published.</div>'}
+    <h1 style="font-size:14px;margin:26px 0 12px">Publish</h1>
+    <div class="row">
+      <input id="relFile" type="file" style="width:260px">
+      <input id="relVersion" placeholder="2.1.0" style="width:110px">
+      <input id="relNotes" placeholder="release notes" style="width:260px">
+      <button class="act primary" onclick="publish()">Upload and sign</button>
+    </div>
+    <pre id="relOut" class="hidden"></pre>`;
+}
+
+async function publish() {
+  const file = document.getElementById('relFile').files[0];
+  const version = document.getElementById('relVersion').value.trim();
+  const notes = document.getElementById('relNotes').value.trim();
+  const out = document.getElementById('relOut');
+  out.classList.remove('hidden');
+  if (!file) return (out.textContent = 'Choose an installer first.');
+  if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) return (out.textContent = 'Version must look like 2.1.0');
+
+  out.textContent = 'Hashing…';
+  const buf = await file.arrayBuffer();
+  const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))]
+    .map(b => b.toString(16).padStart(2, '0')).join('');
+
+  out.textContent = 'Uploading…';
+  const up = await fetch(ADMIN + '/api/releases/upload?name=' + encodeURIComponent(file.name), {
+    method: 'POST',
+    headers: { 'content-type': 'application/octet-stream', 'x-forma-csrf': decodeURIComponent(CSRF) },
+    body: file,
+  });
+  const upJson = await up.json();
+  if (!up.ok) return (out.textContent = 'Upload failed: ' + (upJson.error || up.status));
+
+  out.textContent = 'Signing…';
+  const res = await api('releases', {
+    method: 'POST',
+    body: JSON.stringify({
+      version, notes, mandatory: false, minVersion: '0.0.0',
+      assets: [{ platform: 'win32', arch: 'x64', name: file.name, sha256: digest, size: file.size }],
+    }),
+  });
+  if (!res.ok) return (out.textContent = 'Publish failed: ' + (res.error || 'unknown'));
+  out.textContent = `Published ${version}\nsha256 ${digest}\nsignature ${res.envelope.signature.slice(0, 40)}…`;
+  setTimeout(viewReleases, 900);
+}
+
+const views = { overview: viewOverview, keys: viewKeys, devices: viewDevices, issue: viewIssue, releases: viewReleases, events: viewEvents };
+document.querySelectorAll('nav button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('nav button').forEach(b => b.removeAttribute('aria-current'));
+    btn.setAttribute('aria-current', 'true');
+    views[btn.dataset.view]();
+  });
+});
+views.overview();
+</script>
+</body>
+</html>

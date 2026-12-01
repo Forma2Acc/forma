@@ -5,7 +5,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createLicenseService, createFileStore } from './license-service.mjs';
 import { createCheckpointService } from './checkpoint.mjs';
-import { keyPage, resultPage, errorPage, notFoundPage, existingPage } from './pages.mjs';
+import {
+  keyPage,
+  resultPage,
+  errorPage,
+  notFoundPage,
+  existingPage,
+  stepPage,
+  expiredPage,
+  revokedPage,
+  downloadPage,
+  maskKey,
+  shortDeviceId,
+} from './pages.mjs';
 
 /**
  * Forma Claude — core server.
@@ -37,11 +49,20 @@ const ROOT = path.resolve(__dirname, '..');
 
 const PORT = Number(process.env.PORT || 8080);
 const ADMIN_PATH = (process.env.ADMIN_PATH || 'admin').replace(/^\/+|\/+$/g, '');
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'change-me-now';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+if (!ADMIN_PASSWORD || ADMIN_PASSWORD === 'change-me-now' || ADMIN_PASSWORD.length < 8) {
+  throw new Error('Refusing to start: set ADMIN_PASSWORD to a strong value (8+ characters, not the default).');
+}
 const SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const SESSION_COOKIE = 'forma_admin';
 const MAX_BODY = 256 * 1024;
+
+// Failed-login throttle: exponential delay per client IP plus a global cap.
+const LOGIN_THROTTLE_WINDOW_MS = 10 * 60_000;
+const LOGIN_THROTTLE_GLOBAL_CAP = 50;
+const LOGIN_THROTTLE_DELAY_MAX_MS = 30_000;
+const loginThrottle = { perIp: new Map(), global: [] };
 
 // One persistent directory holds the license database, the signing key and the
 // release assets. On Railway that is a mounted volume, so a redeploy does not
@@ -70,14 +91,26 @@ const license = createLicenseService({
 const CHECKPOINT_MODE =
   process.env.CHECKPOINT_MODE || (process.env.LINKVERTISE_URL ? 'linkvertise' : 'direct');
 
+// Fail closed: never silently mint keys with zero checkpoint in production.
+if (CHECKPOINT_MODE === 'direct' && process.env.NODE_ENV === 'production') {
+  console.warn('[forma] WARNING: CHECKPOINT_MODE=direct in production — keys are minted with no checkpoint at all.');
+  if (process.env.ALLOW_DIRECT_CHECKPOINT !== '1') {
+    console.error('[forma] Refusing to boot. Set ALLOW_DIRECT_CHECKPOINT=1 to override.');
+    process.exit(1);
+  }
+}
+
 const checkpoints = createCheckpointService({
   store,
   secret: process.env.CHECKPOINT_SECRET || SESSION_SECRET,
   mode: CHECKPOINT_MODE,
   linkvertiseUrl: process.env.LINKVERTISE_URL || '',
+  linkvertiseUrl2: process.env.LINKVERTISE_URL_2 || '',
+  linkvertiseUrl3: process.env.LINKVERTISE_URL_3 || '',
   linkvertiseToken: process.env.LINKVERTISE_API_TOKEN || process.env.LINKVERTISE_TOKEN || '',
   postbackSecret: process.env.LINKVERTISE_POSTBACK_SECRET || '',
   tier: process.env.CHECKPOINT_TIER || 'trial',
+  steps: Number(process.env.CHECKPOINT_STEPS || process.env.LINKVERTISE_STEPS || 0) || undefined,
   cooldownMs: Number(process.env.CHECKPOINT_COOLDOWN_SECONDS || 60) * 1_000,
   ipLimitPerHour: Number(process.env.CHECKPOINT_IP_LIMIT || 6),
   origin: process.env.PUBLIC_ORIGIN || '',
@@ -87,7 +120,67 @@ const checkpoints = createCheckpointService({
 const CHECKPOINT_COOKIE = 'forma_chk';
 const CHECKPOINT_COOKIE_PATH = '/get-key';
 
-const events = [];function record(kind, detail = {}) {
+const events = [];
+const metrics = {
+  startedAt: Date.now(),
+  requestsTotal: 0,
+  activateOk: 0,
+  activateFail: 0,
+  validateOk: 0,
+  validateFail: 0,
+  leaseOk: 0,
+  leaseFail: 0,
+  keyIssued: 0,
+  keyExisting: 0,
+};
+const idempotencyCache = new Map(); // scoped idempotency key -> { status, body, expiresAt }
+const inFlightOps = new Map(); // flightKey -> Promise<{ status, body }>
+
+/** Scope an idempotency key to the caller's material (key + device) so a cached
+ * response can never be replayed for a different user. */
+function scopedIdemKey(prefix, idemKey, body) {
+  const material = crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ key: body.key, device: body.deviceId || body.device }))
+    .digest('hex')
+    .slice(0, 32);
+  return `${prefix}:${idemKey}:${material}`;
+}
+
+function runSingleFlightIdempotent(idemKey, flightKey, fn) {
+  const now = Date.now();
+  if (idemKey) {
+    const cached = idempotencyCache.get(idemKey);
+    if (cached && cached.expiresAt > now) {
+      return Promise.resolve({ ...cached, replayed: true });
+    }
+  }
+  const activeKey = idemKey || flightKey;
+  if (activeKey && inFlightOps.has(activeKey)) {
+    return inFlightOps.get(activeKey);
+  }
+  const p = Promise.resolve()
+    .then(fn)
+    .then((out) => {
+      if (idemKey) {
+        idempotencyCache.set(idemKey, { ...out, expiresAt: Date.now() + 60_000 });
+        if (idempotencyCache.size > 2000) {
+          const t = Date.now();
+          for (const [k, v] of idempotencyCache.entries()) {
+            if (v.expiresAt <= t) idempotencyCache.delete(k);
+          }
+        }
+      }
+      return out;
+    })
+    .finally(() => {
+      if (activeKey) inFlightOps.delete(activeKey);
+    });
+  if (activeKey) inFlightOps.set(activeKey, p);
+  return p;
+}
+
+function record(kind, detail = {}) {
   const row = { at: new Date().toISOString(), kind, ...detail };
   events.unshift(row);
   if (events.length > 2000) events.length = 2000;
@@ -96,13 +189,23 @@ const events = [];function record(kind, detail = {}) {
 
 // ── http helpers ─────────────────────────────────────────────────────────────
 
+function clientIp(req) {
+  // Trust only the LAST x-forwarded-for hop: the edge proxy appends the real
+  // client IP, every earlier element is client-supplied and spoofable.
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) return xff.split(',').pop().trim();
+  return req.socket?.remoteAddress || '';
+}
+
 function send(res, status, body, headers = {}) {
   const payload = typeof body === 'string' ? body : JSON.stringify(body);
+  const reqId = res.__formaReqId || '';
   res.writeHead(status, {
     'content-type': typeof body === 'string' ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',
+    ...(reqId ? { 'x-request-id': reqId } : {}),
     ...headers,
   });
   res.end(payload);
@@ -140,13 +243,19 @@ async function streamToFile(req, dest, maxBytes) {
   const hash = crypto.createHash('sha256');
   let size = 0;
   const out = fs.createWriteStream(dest);
+  let streamErr = null;
+  out.on('error', (err) => {
+    streamErr = err;
+  });
   try {
     for await (const chunk of req) {
+      if (streamErr) throw streamErr;
       size += chunk.length;
       if (size > maxBytes) throw new Error('too_large');
       hash.update(chunk);
       if (!out.write(chunk)) await new Promise((resolve) => out.once('drain', resolve));
     }
+    if (streamErr) throw streamErr;
     await new Promise((resolve, reject) => {
       out.end(resolve);
       out.once('error', reject);
@@ -166,11 +275,18 @@ function safeAssetName(name) {
   return value;
 }
 
-function parseCookies(header) {  const out = {};
+function parseCookies(header) {
+  const out = {};
   for (const part of String(header || '').split(';')) {
     const i = part.indexOf('=');
     if (i < 0) continue;
-    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    const name = part.slice(0, i).trim();
+    const raw = part.slice(i + 1).trim();
+    try {
+      out[name] = decodeURIComponent(raw);
+    } catch {
+      out[name] = raw; // malformed escape: keep the raw value, never 500 the route
+    }
   }
   return out;
 }
@@ -205,10 +321,30 @@ function passwordMatches(input) {
 
 // ── pages ────────────────────────────────────────────────────────────────────
 
-const KEY_PAGE = keyPage({ checkpoint: CHECKPOINT_MODE });
+const KEY_PAGE = keyPage({ checkpoint: CHECKPOINT_MODE, steps: checkpoints.steps });
+const STEP_PAGE = stepPage;
 const RESULT_PAGE = resultPage;
 const ERROR_PAGE = errorPage;
 const EXISTING_PAGE = existingPage;
+
+function findActiveLicenseForInstallation(installation) {
+  const clean = String(installation || '').trim();
+  if (!clean) return null;
+  const fromCheckpoint = checkpoints.peek(clean);
+  if (fromCheckpoint && fromCheckpoint.key) return fromCheckpoint;
+  const now = Date.now();
+  const match = store
+    .all('licenses')
+    .filter((l) => l && !l.revokedAt && l.key && l.deviceId === clean && (l.unlimited || !l.expiresAt || l.expiresAt > now))
+    .sort((a, b) => Number(b.expiresAt || 0) - Number(a.expiresAt || 0))[0];
+  if (!match) return null;
+  return {
+    key: match.key,
+    keyId: match.id,
+    tier: match.tier || 'Standard',
+    expiresAt: match.expiresAt || 0,
+  };
+}
 
 /** Newest release asset URL, used by every public download button. */
 function latestDownloadUrl() {
@@ -257,25 +393,115 @@ document.getElementById('f').addEventListener('submit', async (e) => {
 // ── router ───────────────────────────────────────────────────────────────────
 
 const server = http.createServer(async (req, res) => {
+  const reqId = String(req.headers['x-request-id'] || '').trim() || crypto.randomUUID();
+  res.__formaReqId = reqId;
+  metrics.requestsTotal += 1;
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const route = url.pathname.replace(/\/+$/, '') || '/';
 
   try {
     // ── public ──────────────────────────────────────────────────────────────
-    if (route === '/health') return send(res, 200, { ok: true, service: 'forma-claude', at: new Date().toISOString() });
+    if (route === '/health') return send(res, 200, { ok: true, service: 'forma-claude', reqId, at: new Date().toISOString() });
+
+    if (route === '/metrics' && req.method === 'GET') {
+      const totalAct = metrics.activateOk + metrics.activateFail;
+      const activateRate = totalAct > 0 ? Number((metrics.activateOk / totalAct).toFixed(4)) : 1;
+      const totalVal = metrics.validateOk + metrics.validateFail;
+      const validateRate = totalVal > 0 ? Number((metrics.validateOk / totalVal).toFixed(4)) : 1;
+      const uptimeSec = Math.floor((Date.now() - metrics.startedAt) / 1000);
+      const accept = String(req.headers.accept || '');
+      if (accept.includes('text/plain')) {
+        const lines = [
+          `forma_claude_uptime_seconds ${uptimeSec}`,
+          `forma_claude_requests_total ${metrics.requestsTotal}`,
+          `forma_claude_activate_ok_total ${metrics.activateOk}`,
+          `forma_claude_activate_fail_total ${metrics.activateFail}`,
+          `forma_claude_activate_success_rate ${activateRate}`,
+          `forma_claude_validate_ok_total ${metrics.validateOk}`,
+          `forma_claude_validate_fail_total ${metrics.validateFail}`,
+          `forma_claude_validate_success_rate ${validateRate}`,
+          `forma_claude_lease_ok_total ${metrics.leaseOk}`,
+          `forma_claude_lease_fail_total ${metrics.leaseFail}`,
+          `forma_claude_keys_issued_total ${metrics.keyIssued}`,
+          `forma_claude_keys_existing_returned_total ${metrics.keyExisting}`,
+        ].join('\n') + '\n';
+        return send(res, 200, lines, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' });
+      }
+      return send(res, 200, {
+        ok: true,
+        service: 'forma-claude',
+        uptimeSec,
+        activateSuccessRate: activateRate,
+        validateSuccessRate: validateRate,
+        alertLowActivationRate: (totalAct >= 10 && activateRate < 0.7) || (totalVal >= 10 && validateRate < 0.7),
+        ...metrics,
+      });
+    }
 
     if ((route === '/download' || route === '/download/latest') && req.method === 'GET') {
       const target = latestDownloadUrl();
       if (!target) return send(res, 404, ERROR_PAGE('No release is published yet.', 'Try again in a few minutes.'));
+      if (url.searchParams.get('page') === '1') {
+        return send(res, 200, downloadPage({ assetUrl: target }));
+      }
       return send(res, 302, '', { location: target });
     }
 
-    if (route === '/get-key' && req.method === 'GET') {
-      // A returning browser with a live key sees that key, not another ad page.
+    if (route === '/api/key-status' && req.method === 'GET') {
       const cookies = parseCookies(req.headers.cookie);
-      const installation = decodeURIComponent(cookies.forma_inst || '');
-      const live = installation ? checkpoints.peek(installation) : null;
-      if (live) return send(res, 200, EXISTING_PAGE(live.key, live));
+      const cookieInstallation = (cookies.forma_inst || '').trim();
+      const queryInstallation = (url.searchParams.get('installation') || url.searchParams.get('device') || '').trim();
+      const installation = queryInstallation || cookieInstallation;
+      const live = installation ? findActiveLicenseForInstallation(installation) : null;
+      if (live && live.key) {
+        metrics.keyExisting += 1;
+        // The full key is only revealed through the HttpOnly forma_inst cookie
+        // path; a query-param id alone gets the masked form.
+        const viaCookie = !queryInstallation && Boolean(cookieInstallation);
+        return send(res, 200, {
+          ok: true,
+          existing: true,
+          status: 'valid',
+          ...(viaCookie ? { key: live.key } : {}),
+          maskedKey: maskKey(live.key),
+          expiresAt: live.expiresAt || 0,
+          shortDevice: shortDeviceId(installation),
+          tier: live.tier || 'Standard',
+        });
+      }
+      return send(res, 200, { ok: true, existing: false, status: 'idle', shortDevice: shortDeviceId(installation) });
+    }
+
+    if (route === '/get-key/expired' && req.method === 'GET') {
+      return send(res, 200, expiredPage({ device: url.searchParams.get('installation') || '' }));
+    }
+
+    if (route === '/get-key/revoked' && req.method === 'GET') {
+      return send(res, 200, revokedPage({ device: url.searchParams.get('installation') || '' }));
+    }
+
+    if (route === '/get-key/checkpoint' && req.method === 'GET') {
+      return send(res, 200, STEP_PAGE({ completedSteps: 1, totalSteps: checkpoints.steps || 2, nextUrl: '/get-key/start' }));
+    }
+
+    if (route === '/get-key' && req.method === 'GET') {
+      // ALWAYS check for an existing valid key first (D10): never send a returning user with a live key through a new checkpoint or cooldown
+      const cookies = parseCookies(req.headers.cookie);
+      const installation = (
+        url.searchParams.get('installation') ||
+        url.searchParams.get('device') ||
+        cookies.forma_inst || ''
+      ).trim();
+      const live = installation ? findActiveLicenseForInstallation(installation) : null;
+      if (live && live.key) {
+        metrics.keyExisting += 1;
+        return send(res, 200, EXISTING_PAGE(live.key, { ...live, installation }));
+      }
+      const coreGw = (process.env.CORE_GATEWAY_URL || '').trim().replace(/\/+$/, '');
+      if (coreGw && url.searchParams.get('local') !== '1') {
+        const q = installation ? `?device=${encodeURIComponent(installation)}` : '';
+        return send(res, 302, '', { location: `${coreGw}/get-key/claude${q}` });
+      }
       return send(res, 200, KEY_PAGE);
     }
 
@@ -283,10 +509,10 @@ const server = http.createServer(async (req, res) => {
     if (route === '/get-key/start' && req.method === 'GET') {
       const cookies = parseCookies(req.headers.cookie);
       const installation =
-        url.searchParams.get('installation') || decodeURIComponent(cookies.forma_inst || '') || '';
+        url.searchParams.get('installation') || cookies.forma_inst || '';
       const started = await checkpoints.start({
         installation,
-        ip: req.socket.remoteAddress || '',
+        ip: clientIp(req),
         ua: req.headers['user-agent'] || '',
         origin: process.env.PUBLIC_ORIGIN || `http://${req.headers.host || 'localhost'}`,
       });
@@ -324,7 +550,9 @@ const server = http.createServer(async (req, res) => {
 
     if (route === '/get-key/return' && req.method === 'GET') {
       const cookies = parseCookies(req.headers.cookie);
-      const token = url.searchParams.get('c') || decodeURIComponent(cookies[CHECKPOINT_COOKIE] || '');
+      // No IP-only fallback: the checkpoint cookie set by /get-key/start is the
+      // only way a pending challenge reaches this page.
+      const token = url.searchParams.get('c') || cookies[CHECKPOINT_COOKIE] || '';
       // Linkvertise appends ?hash=… to the destination once the ad is done.
       const hash =
         url.searchParams.get('hash') ||
@@ -334,8 +562,13 @@ const server = http.createServer(async (req, res) => {
       const done = await checkpoints.complete({
         token,
         hash,
-        ip: req.socket.remoteAddress || '',
+        ip: clientIp(req),
       });
+
+      if (done.pendingNextStep) {
+        record('checkpoint.step', { step: done.completedSteps, total: done.totalSteps });
+        return send(res, 200, STEP_PAGE(done));
+      }
 
       if (!done.ok) {
         record('checkpoint.incomplete', { error: done.error, state: done.state || null });
@@ -349,6 +582,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       const [minted] = license.mint({ tier: done.checkpoint.tier, batch: 'checkpoint' });
+      metrics.keyIssued += 1;
       checkpoints.attachKey(done.checkpoint.id, minted.id);
       record('key.issued', {
         tier: done.checkpoint.tier,
@@ -360,7 +594,7 @@ const server = http.createServer(async (req, res) => {
 
     if (route === '/get-key/claim' && req.method === 'GET') {
       const cookies = parseCookies(req.headers.cookie);
-      const token = decodeURIComponent(cookies[CHECKPOINT_COOKIE] || '');
+      const token = cookies[CHECKPOINT_COOKIE] || '';
       let hash = url.searchParams.get('hash') || '';
       const landed = url.searchParams.get('u') || '';
       if (!hash && landed) {
@@ -380,7 +614,11 @@ const server = http.createServer(async (req, res) => {
         );
       }
 
-      const done = await checkpoints.complete({ token, hash, ip: req.socket.remoteAddress || '' });
+      const done = await checkpoints.complete({ token, hash, ip: clientIp(req) });
+      if (done.pendingNextStep) {
+        record('checkpoint.step', { step: done.completedSteps, total: done.totalSteps, via: 'claim' });
+        return send(res, 200, STEP_PAGE(done));
+      }
       if (!done.ok) {
         record('checkpoint.claim_failed', { error: done.error, state: done.state || null });
         const hint =
@@ -393,6 +631,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       const [minted] = license.mint({ tier: done.checkpoint.tier, batch: 'checkpoint' });
+      metrics.keyIssued += 1;
       checkpoints.attachKey(done.checkpoint.id, minted.id);
       record('key.issued', {
         tier: done.checkpoint.tier,
@@ -418,13 +657,27 @@ const server = http.createServer(async (req, res) => {
 
     if (route === '/v1/validate' && req.method === 'POST') {
       const body = await readBody(req);
-      const result = license.validate({
-        key: body.key,
-        device: body.device,
-        nonce: body.nonce,
-        appVersion: body.appVersion,
+      const idemKey = String(req.headers['idempotency-key'] || '').trim();
+      const flightKey = `val:${String(body.device || '').slice(0, 16)}:${String(body.nonce || '').slice(0, 16)}`;
+      const out = await runSingleFlightIdempotent(idemKey ? scopedIdemKey('val', idemKey, body) : '', flightKey, async () => {
+        const result = await license.validate({
+          key: body.key,
+          device: body.device,
+          nonce: body.nonce,
+          appVersion: body.appVersion,
+        });
+        let isActive = false;
+        try {
+          const envPayload = result?.envelope?.payload ? JSON.parse(result.envelope.payload) : null;
+          isActive = envPayload ? envPayload.status === 'active' : Boolean(result?.status === 'active');
+        } catch {
+          isActive = false;
+        }
+        if (isActive) metrics.validateOk += 1;
+        else metrics.validateFail += 1;
+        return { status: 200, body: result };
       });
-      return send(res, 200, result);
+      return send(res, out.status, out.body);
     }
 
     if (route.startsWith('/downloads/') && req.method === 'GET') {
@@ -440,25 +693,46 @@ const server = http.createServer(async (req, res) => {
         'cache-control': 'public, max-age=300',
         'x-content-type-options': 'nosniff',
       });
-      return fs.createReadStream(file).pipe(res);
+      const rs = fs.createReadStream(file);
+      // A client that aborts a download must not keep the archive open: on Linux
+      // the unlinked file would keep its blocks allocated until the service restarts.
+      res.on('close', () => rs.destroy());
+      rs.on('error', () => res.destroy());
+      return rs.pipe(res);
     }
 
     if (route === '/v1/activate' && req.method === 'POST') {
       const body = await readBody(req);
-      const result = license.activate({
-        key: body.key,
-        deviceId: body.deviceId,
-        appVersion: body.appVersion,
-        platform: body.platform,
+      const idemKey = String(req.headers['idempotency-key'] || body.idempotencyKey || '').trim();
+      const flightKey = `act:${String(body.deviceId || '').slice(0, 16)}:${crypto.createHash('sha256').update(String(body.key || '')).digest('hex').slice(0, 12)}`;
+      const out = await runSingleFlightIdempotent(idemKey ? scopedIdemKey('act', idemKey, body) : '', flightKey, async () => {
+        const result = license.activate({
+          key: body.key,
+          deviceId: body.deviceId,
+          appVersion: body.appVersion,
+          platform: body.platform,
+        });
+        if (result.ok) {
+          metrics.activateOk += 1;
+          record('license.activated', { reqId, id: result.license.id, device: String(body.deviceId).slice(0, 8) });
+        } else {
+          metrics.activateFail += 1;
+          record('license.activate_failed', { reqId, error: result.error || 'rejected' });
+        }
+        return { status: result.ok ? 200 : 403, body: result };
       });
-      if (result.ok) record('license.activated', { id: result.license.id, device: String(body.deviceId).slice(0, 8) });
-      return send(res, result.ok ? 200 : 403, result);
+      return send(res, out.status, out.body);
     }
 
     if (route === '/v1/lease' && req.method === 'POST') {
       const body = await readBody(req);
-      const result = license.lease({ key: body.key, deviceId: body.deviceId });
-      if (result.ok) record('lease.issued', { id: result.payload.lid });
+      const result = await license.lease({ key: body.key, deviceId: body.deviceId });
+      if (result.ok) {
+        metrics.leaseOk += 1;
+        record('lease.issued', { reqId, id: result.payload.lid });
+      } else {
+        metrics.leaseFail += 1;
+      }
       return send(res, result.ok ? 200 : 403, result);
     }
 
@@ -478,17 +752,62 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { publicKey: license.publicKeyPem });
     }
 
+    if (route === '/v1/bridge/issue' && req.method === 'POST') {
+      // Only CLAUDE_BRIDGE_SECRET authenticates the bridge — no admin-password
+      // fallback. With the secret unset the endpoint fails closed.
+      const envBridge = process.env.CLAUDE_BRIDGE_SECRET || '';
+      if (!envBridge) return send(res, 503, { ok: false, error: 'bridge_disabled' });
+      const secret = String(req.headers['x-forma-bridge'] || '');
+      const validBridge = secret.length === envBridge.length && crypto.timingSafeEqual(Buffer.from(secret), Buffer.from(envBridge));
+      if (!secret || !validBridge) {
+        return send(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      const body = await readBody(req);
+      const tier = ['trial', 'standard', 'pro'].includes(body.tier) ? body.tier : 'standard';
+      const count = Math.max(1, Math.min(25, Number(body.count) || 1));
+      const batch = String(body.batch || 'core-bridge').slice(0, 64);
+      const issuedBy = String(body.issuedBy || 'forma-core').slice(0, 64);
+      const keys = license.mint({ tier, count, batch, issuedBy, unlimited: !!body.unlimited });
+      metrics.keyIssued += keys.length;
+      record('keys.bridge_minted', { count: keys.length, tier, batch, unlimited: !!body.unlimited });
+      return send(res, 200, { ok: true, keys });
+    }
+
     // ── admin ───────────────────────────────────────────────────────────────
     if (route === `/${ADMIN_PATH}/login` && req.method === 'POST') {
+      const ipHash = crypto.createHash('sha256').update(String(clientIp(req) || 'unknown')).digest('hex').slice(0, 24);
+      const now = Date.now();
+      while (loginThrottle.global.length && now - loginThrottle.global[0] >= LOGIN_THROTTLE_WINDOW_MS) {
+        loginThrottle.global.shift();
+      }
+      if (loginThrottle.global.length >= LOGIN_THROTTLE_GLOBAL_CAP) {
+        return send(res, 429, { ok: false, error: 'too_many_attempts' });
+      }
+      const state = loginThrottle.perIp.get(ipHash);
+      if (state && state.delayUntil > now) {
+        await new Promise((resolve) => setTimeout(resolve, state.delayUntil - now));
+      }
       const body = await readBody(req);
       if (!passwordMatches(body.password)) {
+        const fails = (loginThrottle.perIp.get(ipHash)?.fails || 0) + 1;
+        if (loginThrottle.perIp.size > 10_000) {
+          const t = Date.now();
+          for (const [k, v] of loginThrottle.perIp) if (v.delayUntil <= t) loginThrottle.perIp.delete(k);
+        }
+        loginThrottle.perIp.set(ipHash, {
+          fails,
+          delayUntil: Date.now() + Math.min(1000 * 2 ** (fails - 1), LOGIN_THROTTLE_DELAY_MAX_MS),
+        });
+        loginThrottle.global.push(Date.now());
         record('admin.login.failed', { ip: req.socket.remoteAddress });
         return send(res, 401, { ok: false, error: 'bad_credentials' });
       }
+      loginThrottle.perIp.delete(ipHash);
       const token = signSession(Date.now() + SESSION_TTL_MS);
       record('admin.login', { ip: req.socket.remoteAddress });
+      const secure = String(req.headers['x-forwarded-proto'] || '').includes('https') ? '; Secure' : '';
       return send(res, 200, { ok: true }, {
-        'set-cookie': `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`,
+        'set-cookie': `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}${secure}`,
       });
     }
 
@@ -567,6 +886,13 @@ const server = http.createServer(async (req, res) => {
       if (action === 'releases/upload' && req.method === 'POST') {
         const name = safeAssetName(url.searchParams.get('name'));
         if (!name) return send(res, 400, { ok: false, error: 'bad_name' });
+        await fs.promises.mkdir(RELEASES_DIR, { recursive: true });
+        // Prune older release archives on the 500 MB Railway volume before writing the new one.
+        for (const existing of await fs.promises.readdir(RELEASES_DIR).catch(() => [])) {
+          if (existing !== name && /\.(zip|exe|part)$/i.test(existing)) {
+            await fs.promises.rm(path.join(RELEASES_DIR, existing), { force: true }).catch(() => {});
+          }
+        }
         const dest = path.join(RELEASES_DIR, name);
         try {
           const out = await streamToFile(req, dest, MAX_UPLOAD_BYTES);
@@ -575,6 +901,65 @@ const server = http.createServer(async (req, res) => {
         } catch (err) {
           const tooLarge = String(err?.message) === 'too_large';
           return send(res, tooLarge ? 413 : 500, { ok: false, error: tooLarge ? 'too_large' : 'upload_failed' });
+        }
+      }
+      if (action === 'releases/upload-chunk' && req.method === 'POST') {
+        const name = safeAssetName(url.searchParams.get('name'));
+        if (!name) return send(res, 400, { ok: false, error: 'bad_name' });
+        const offset = Number(url.searchParams.get('offset') || 0);
+        const finalize = url.searchParams.get('finalize') === '1';
+        if (!Number.isInteger(offset) || offset < 0 || offset > MAX_UPLOAD_BYTES) {
+          return send(res, 400, { ok: false, error: 'bad_offset' });
+        }
+        await fs.promises.mkdir(RELEASES_DIR, { recursive: true });
+        const partPath = path.join(RELEASES_DIR, `${name}.part`);
+        const dest = path.join(RELEASES_DIR, name);
+        if (offset === 0) {
+          for (const existing of await fs.promises.readdir(RELEASES_DIR).catch(() => [])) {
+            if (existing !== `${name}.part` && /\.(zip|exe|part)$/i.test(existing)) {
+              await fs.promises.rm(path.join(RELEASES_DIR, existing), { force: true }).catch(() => {});
+            }
+          }
+          await fs.promises.rm(partPath, { force: true }).catch(() => {});
+        }
+        try {
+          const fh = await fs.promises.open(partPath, offset === 0 || !fs.existsSync(partPath) ? 'w+' : 'r+');
+          let written = 0;
+          try {
+            let pos = offset;
+            for await (const chunk of req) {
+              if (pos + chunk.length > MAX_UPLOAD_BYTES) throw new Error('too_large');
+              await fh.write(chunk, 0, chunk.length, pos);
+              pos += chunk.length;
+              written += chunk.length;
+            }
+          } finally {
+            await fh.close();
+          }
+          if (!finalize) {
+            return send(res, 200, { ok: true, name, offset, written, nextOffset: offset + written });
+          }
+          const hash = crypto.createHash('sha256');
+          let totalSize = 0;
+          await new Promise((resolve, reject) => {
+            const rs = fs.createReadStream(partPath);
+            rs.on('data', (c) => { totalSize += c.length; hash.update(c); });
+            rs.on('end', resolve);
+            rs.on('error', reject);
+          });
+          await fs.promises.rename(partPath, dest);
+          const sha256 = hash.digest('hex');
+          record('release.uploaded', { name, bytes: totalSize });
+          return send(res, 200, { ok: true, name, size: totalSize, sha256 });
+        } catch (err) {
+          console.error('[upload-chunk] error at offset', offset, err);
+          const tooLarge = String(err?.message) === 'too_large';
+          return send(res, tooLarge ? 413 : 500, {
+            ok: false,
+            error: tooLarge ? 'too_large' : 'upload_failed',
+            code: err?.code || null,
+            detail: String(err?.message || err).slice(0, 160),
+          });
         }
       }
       if (action === 'releases' && req.method === 'POST') {

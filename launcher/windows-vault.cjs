@@ -59,10 +59,44 @@ function posixDecrypt(blob){
  decipher.setAuthTag(buf.subarray(tagStart,encStart));
  return Buffer.concat([decipher.update(buf.subarray(encStart)),decipher.final()]);
 }
-function crypt(value,decrypt){
- if(process.platform==='linux'||process.platform==='darwin'){
-  return Promise.resolve().then(()=>decrypt?posixDecrypt(value):posixEncrypt(Buffer.from(value)));
- }
+// FCH1 envelope: 'FCH1' + HMAC-SHA256(deriveMachineKey('fc-vault-mac-v1'), iv+tag+enc) + iv + tag + enc.
+// Adds tamper integrity on top of the confidentiality-only DPAPI/FRMV1 layers; legacy
+// FRMV1 (POSIX) and raw DPAPI (Windows) blobs stay readable and are rewritten as FCH1
+// on the next write. MAC is verified with crypto.timingSafeEqual BEFORE decrypting.
+const FCH1_MAGIC=Buffer.from('FCH1','ascii');
+function deriveMachineKey(purpose){
+ const uid=typeof process.getuid==='function'?String(process.getuid()):String((os.userInfo&&os.userInfo().uid)||0);
+ const ikm=Buffer.concat([ENTROPY,Buffer.from(`:${readMachineSecret()}:${uid}:${os.homedir()}:${purpose}`,'utf8')]);
+ return crypto.scryptSync(ikm,purpose,32,{N:16384,r:8,p:1});
+}
+function fcBodyKey(){
+ return process.platform==='win32'?deriveMachineKey('fc-vault-key-v1'):posixKey();
+}
+function fch1Body(plain,bodyKey){
+ const iv=crypto.randomBytes(12);
+ const cipher=crypto.createCipheriv('aes-256-gcm',bodyKey,iv);
+ cipher.setAAD(ENTROPY);
+ const enc=Buffer.concat([cipher.update(plain),cipher.final()]);
+ return Buffer.concat([iv,cipher.getAuthTag(),enc]);
+}
+function fch1Seal(plain,bodyKey){
+ const body=fch1Body(plain,bodyKey);
+ return Buffer.concat([FCH1_MAGIC,crypto.createHmac('sha256',deriveMachineKey('fc-vault-mac-v1')).update(body).digest(),body]);
+}
+function isFch1(blob){
+ return Buffer.isBuffer(blob)&&blob.length>=FCH1_MAGIC.length+32+12+16&&blob.subarray(0,FCH1_MAGIC.length).equals(FCH1_MAGIC);
+}
+function fch1Open(blob,bodyKey){
+ const mac=blob.subarray(FCH1_MAGIC.length,FCH1_MAGIC.length+32);
+ const body=blob.subarray(FCH1_MAGIC.length+32);
+ const want=crypto.createHmac('sha256',deriveMachineKey('fc-vault-mac-v1')).update(body).digest();
+ if(!crypto.timingSafeEqual(mac,want))throw Error('Vault integrity check failed.');
+ const decipher=crypto.createDecipheriv('aes-256-gcm',bodyKey,body.subarray(0,12));
+ decipher.setAAD(ENTROPY);
+ decipher.setAuthTag(body.subarray(12,28));
+ return Buffer.concat([decipher.update(body.subarray(28)),decipher.final()]);
+}
+function dpapi(value,decrypt){
  if(process.platform!=='win32')return Promise.reject(Error('Encrypted storage is unavailable on this platform.'));
  const command="$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Security;$b=[Convert]::FromBase64String([Console]::In.ReadToEnd());$e=[Text.Encoding]::UTF8.GetBytes('FormaAccess-v1');$r=[Security.Cryptography.ProtectedData]::"+(decrypt?'Unprotect':'Protect')+"($b,$e,[Security.Cryptography.DataProtectionScope]::CurrentUser);[Console]::Out.Write([Convert]::ToBase64String($r))";
  return new Promise((resolve,reject)=>{
@@ -77,4 +111,34 @@ function crypt(value,decrypt){
   child.stdin.on('error',()=>{});child.stdin.end(Buffer.from(value).toString('base64'));
  });
 }
-module.exports={isEncryptionAvailable:()=>process.platform==='win32'||process.platform==='linux'||process.platform==='darwin',encryptString:value=>crypt(Buffer.from(value,'utf8'),false),decryptString:async value=>(await crypt(value,true)).toString('utf8')};
+async function encryptString(value){
+ const plain=Buffer.from(value,'utf8');
+ if(process.platform==='win32')return dpapi(fch1Seal(plain,fcBodyKey()),false);
+ if(process.platform==='linux'||process.platform==='darwin')return fch1Seal(plain,fcBodyKey());
+ throw Error('Encrypted storage is unavailable on this platform.');
+}
+async function decryptString(value){
+ try{
+  if(process.platform==='win32'){
+   let blob=null;
+   try{
+    blob=await dpapi(value,true);
+   }catch{
+    const raw=Buffer.from(value);
+    if(isFch1(raw))blob=raw;
+   }
+   if(!blob)return null;
+   if(isFch1(blob))return fch1Open(blob,fcBodyKey()).toString('utf8');
+   return blob.toString('utf8');
+  }
+  if(process.platform==='linux'||process.platform==='darwin'){
+   const raw=Buffer.from(value);
+   if(isFch1(raw))return fch1Open(raw,fcBodyKey()).toString('utf8');
+   return posixDecrypt(raw).toString('utf8');
+  }
+  return null;
+ }catch{
+  return null;
+ }
+}
+module.exports={isEncryptionAvailable:()=>process.platform==='win32'||process.platform==='linux'||process.platform==='darwin',encryptString,decryptString};

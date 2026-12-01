@@ -51,21 +51,63 @@ export async function adminSession({ api, adminPath = 'admin', password }) {
     },
     async upload(file, name) {
       const stat = await fs.promises.stat(file);
-      const stream = fs.createReadStream(file);
-      const out = await fetch(`${base}/${adminPath}/api/releases/upload?name=${encodeURIComponent(name)}`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/octet-stream',
-          'content-length': String(stat.size),
-          cookie,
-          'x-forma-csrf': csrf,
-        },
-        body: stream,
-        duplex: 'half',
-      });
-      const json = await out.json().catch(() => null);
-      if (!out.ok) throw new Error(`upload failed (HTTP ${out.status}) ${JSON.stringify(json)}`);
-      return json;
+      const chunkSize = 10 * 1024 * 1024;
+      if (stat.size <= chunkSize) {
+        const buf = await fs.promises.readFile(file);
+        const out = await fetch(`${base}/${adminPath}/api/releases/upload?name=${encodeURIComponent(name)}`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-length': String(buf.length),
+            cookie,
+            'x-forma-csrf': csrf,
+          },
+          body: buf,
+        });
+        const json = await out.json().catch(() => null);
+        if (!out.ok) throw new Error(`upload failed (HTTP ${out.status}) ${JSON.stringify(json)}`);
+        return json;
+      }
+      const fh = await fs.promises.open(file, 'r');
+      let lastJson = null;
+      try {
+        let offset = 0;
+        const buf = Buffer.allocUnsafe(chunkSize);
+        while (offset < stat.size) {
+          const toRead = Math.min(chunkSize, stat.size - offset);
+          const { bytesRead } = await fh.read(buf, 0, toRead, offset);
+          if (bytesRead <= 0) break;
+          const finalize = offset + bytesRead >= stat.size ? '1' : '0';
+          const slice = buf.subarray(0, bytesRead);
+          let uploadedChunk = null;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            const out = await fetch(
+              `${base}/${adminPath}/api/releases/upload-chunk?name=${encodeURIComponent(name)}&offset=${offset}&finalize=${finalize}`,
+              {
+                method: 'POST',
+                headers: {
+                  'content-type': 'application/octet-stream',
+                  'content-length': String(slice.length),
+                  cookie,
+                  'x-forma-csrf': csrf,
+                },
+                body: slice,
+              },
+            );
+            const json = await out.json().catch(() => null);
+            if (out.ok) { uploadedChunk = json; break; }
+            if (attempt === 3) throw new Error(`chunk upload failed at ${offset} (HTTP ${out.status}) ${JSON.stringify(json)}`);
+            await new Promise((r) => setTimeout(r, 800 * attempt));
+          }
+          offset += bytesRead;
+          lastJson = uploadedChunk;
+          const pct = Math.round((offset * 100) / stat.size);
+          console.log(`  chunk ${Math.round(offset / 1048576)}/${Math.round(stat.size / 1048576)} MB (${pct}%)`);
+        }
+      } finally {
+        await fh.close();
+      }
+      return lastJson;
     },
   };
 }

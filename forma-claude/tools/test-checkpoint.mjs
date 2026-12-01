@@ -195,13 +195,13 @@ await withServer(
 // only for one known hash, which is exactly the contract the real endpoint has.
 console.log('\nlinkvertise mode');
 
-const GOOD_HASH = 'a'.repeat(64);
+const VALID_HASHES = new Set(['a'.repeat(64), 'c'.repeat(64), 'd'.repeat(64), 'e'.repeat(64), 'f'.repeat(64), '1'.repeat(64)]);
 const mock = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   const hash = url.searchParams.get('hash') || '';
   const token = url.searchParams.get('token') || '';
   res.writeHead(200, { 'content-type': 'text/plain' });
-  res.end(token === 'lv-test-token' && hash === GOOD_HASH ? 'true' : 'false');
+  res.end(token === 'lv-test-token' && VALID_HASHES.has(hash) ? 'true' : 'false');
 });
 await new Promise((resolve) => mock.listen(0, '127.0.0.1', resolve));
 const mockPort = mock.address().port;
@@ -233,32 +233,35 @@ await withServer(
     });
     ok('a hash the provider rejects issues nothing', badProof.status === 400);
 
-    const good = await fetch(`${base}/get-key/return?hash=${GOOD_HASH}`, { headers: { cookie } });
-    ok('a provider-confirmed hash issues a key', good.status === 200 && keyFrom(await good.text()).startsWith('FORMA1.'));
+    const step1 = await fetch(`${base}/get-key/return?hash=${'a'.repeat(64)}`, { headers: { cookie } });
+    const step1Html = await step1.text();
+    ok('step 1 of 2 advances to step 2 without minting a key yet', step1.status === 200 && !keyFrom(step1Html) && step1Html.includes('2'));
 
-    const replay = await fetch(`${base}/get-key/return?hash=${GOOD_HASH}`, { headers: { cookie } });
+    const reusedHash = await fetch(`${base}/get-key/return?hash=${'a'.repeat(64)}`, { headers: { cookie } });
+    ok('reusing step 1 hash for step 2 is refused', reusedHash.status === 400);
+
+    const good = await fetch(`${base}/get-key/return?hash=${'c'.repeat(64)}`, { headers: { cookie } });
+    ok('step 2 of 2 issues a key', good.status === 200 && keyFrom(await good.text()).startsWith('FORMA1.'));
+
+    const replay = await fetch(`${base}/get-key/return?hash=${'c'.repeat(64)}`, { headers: { cookie } });
     ok('the challenge cannot be replayed', replay.status === 400);
 
-    // The paste path: the user lands on another page, copies its address, and
-    // pastes it into the key page. Same verification, same single use.
+    // The paste path: 2 ads also enforced via /get-key/claim.
     const second = await fetch(`${base}/get-key/start?installation=inst-eeee5555`, {
       redirect: 'manual',
     });
     const secondCookie = String(second.headers.get('set-cookie') || '').split(';')[0];
-    const claimed = await fetch(`${base}/get-key/claim?hash=${GOOD_HASH}`, {
-      headers: { cookie: secondCookie },
-    });
-    ok(
-      'a pasted landed address issues a key',
-      claimed.status === 200 && keyFrom(await claimed.text()).startsWith('FORMA1.'),
-    );
+    const c1 = await fetch(`${base}/get-key/claim?hash=${'e'.repeat(64)}`, { headers: { cookie: secondCookie } });
+    ok('claim step 1 advances without minting', c1.status === 200 && !keyFrom(await c1.text()));
+    const c2 = await fetch(`${base}/get-key/claim?hash=${'f'.repeat(64)}`, { headers: { cookie: secondCookie } });
+    ok('claim step 2 issues a key', c2.status === 200 && keyFrom(await c2.text()).startsWith('FORMA1.'));
 
-    const claimedAgain = await fetch(`${base}/get-key/claim?hash=${GOOD_HASH}`, {
+    const claimedAgain = await fetch(`${base}/get-key/claim?hash=${'f'.repeat(64)}`, {
       headers: { cookie: secondCookie },
     });
     ok('the pasted challenge is single-use', claimedAgain.status === 400);
 
-    const noSession = await fetch(`${base}/get-key/claim?hash=${GOOD_HASH}`);
+    const noSession = await fetch(`${base}/get-key/claim?hash=${'a'.repeat(64)}`);
     ok('claim without a checkpoint session is refused', noSession.status === 400);
 
     ok('the token was signed', /^c1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token));

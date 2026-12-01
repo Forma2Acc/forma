@@ -1543,6 +1543,18 @@ function createChatStore({ rootDir, getSessionKey, getAccounts, safeStorage = nu
       }
       return { targets, rootByTarget };
     }
+    if (orgUuid === '*') {
+      // An archived conversation can be opened while a different account or
+      // organization is active. The clone target is still the same chat, so
+      // resolve it globally instead of forking a second live conversation.
+      const suffix = `:${oldUuid}`;
+      let best = null;
+      for (const [k, v] of Object.entries(map)) {
+        if (!v || !v.newUuid || !k.endsWith(suffix)) continue;
+        if (!best || String(v.at || '') > String(best.at || '')) best = { ...v, orgUuid: k.slice(0, -suffix.length) };
+      }
+      return best;
+    }
     return map[`${orgUuid}:${oldUuid}`] || null;
   }
 

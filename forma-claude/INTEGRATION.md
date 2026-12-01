@@ -166,61 +166,24 @@ Expected: `saved > 0`, `conversations` equals the real chat count, and
 
 | Piece | Value |
 | --- | --- |
-| Key site | https://forma-claude-production.up.railway.app/get-key |
-| One-click payload | https://forma-claude-production.up.railway.app/download |
-| Payload release | 2.1.15 (artifact missing at time of check, see below) |
-| OTA catalog | `https://forma-core-production.up.railway.app/v1/releases/latest` -> 1.9.x |
+| Main portal & key gateway (`forma-core`) | `https://forma-core-production.up.railway.app` (`/download`, `/get-key`, `/get-key/code`, `/get-key/claude`, `/metrics`) |
+| Forma Claude service (`forma-claude`) | `https://forma-claude-production.up.railway.app` (`/get-key`, `/download`, `/api/key-status`, `/metrics`) |
+| Forma Claude payload release | `2.1.15` (live release SHA-256 `7ec88c7e…`; local rebuilt ASAR SHA-256 `95e7717aee64562897768c936ff5658f34634c6f45b63cac37e8d02eb4c0524f`, pinned with `localPin: true`) |
+| Forma Launcher release | `1.9.5`, GitHub `v1.9.5` (`Latest`, `Forma-Setup-1.9.5.exe` SHA-256 `98579c59c26e121cbb189a2870c2134d735aec67cf7671fdff46d3bb3e4ec415`, `forma-manifest.json` SHA-256 `58ab650cf02298264f5b75390c9744f30a6cc89305994684912c205d11faacfa`, `forma-update.json`, `SHA256SUMS.txt`) + `forma-launcher-v1.9.5` (`Forma-Launcher-1.9.5-win64.zip` SHA-256 `4a362fa40b5d1fa8fba0e4c3843a1579679a3adabc5e0534049677431c6932ba`) |
+| Forma Code release | `1.5.8`, GitHub `forma-code-v1.5.8` (`FormaCode-Setup-1.5.8.exe` SHA-256 `e62481fedd6da86efd827949a4d9fbd943d5edcf8720edab65ef4be4e32b9f3e`, `SHA256SUMS.txt`) |
+| Qwen Desktop runtime | `1.0.3`, ASAR fuse guard verified (`2a766982c8d23571e09c26e01d8d5ff9223f4c020ff783229adad56c9f5742ec`) via `tools/qwen-fuse-guard.cjs` |
+| OTA catalog (`forma-core`) | `https://forma-core-production.up.railway.app/v1/releases/latest` -> `1.9.5` (`FORMA-UPDATE-v1\n`) |
+| Code OTA catalog (`forma-core`) | `https://forma-core-production.up.railway.app/v1/code/releases/latest` -> `1.5.8` (`FORMA-CODE-UPDATE-v1\n`) |
+| Claude OTA catalog (`forma-claude`) | `https://forma-claude-production.up.railway.app/v1/releases/latest` -> `2.1.15` (`FORMA-CLAUDE-RELEASE-v1\n`) |
 
-### Agent bridge (this release)
+### Key policy & continuity invariants
 
-The overlay now installs its fetch/XHR hook in the page's **main world** from
-the main process (`forma:reset:inject-main` -> `webContents.executeJavaScript`).
-A preload runs in an isolated world, so its own `webFrame.executeJavaScript`
-could never patch the `fetch` the web app actually calls; that was the reason
-the notice and the tool blocks silently never reached the model.
+- **Rolling active window**: Every accepted `/v1/validate` (and `/v1/code/validate`) slides `expiresAt` forward server-side (`KEY_WINDOW_HOURS=5` on `forma-claude`, `KEY_HOURS=5` for `FORMA1` on `forma-core`, `CODE_KEY_HOURS=10` for `FCODE1` on `forma-core`). Active sessions never lapse; idle keys expire on their own.
+- **Returning valid key**: `/get-key`, `/get-key/start`, and `/api/key-status` return the existing active key immediately (masked with reveal toggle, live countdown, bound device, and copy button) — never a cooldown screen.
+- **Claude continuity**: Blocking pre-reset `captureBarrier()` reads live `session.defaultSession.cookies`, writes atomic `fsync` JSONs + content-addressed blobs + `journal.ndjson` + `pre-reset-snapshot.json`, and aborts cleanly if capture is incomplete (with explicit risky override). Live UUIDs are never hidden (`hiddenTargets` removed); archived rows are strictly additive and sorted numerically via `Date.parse`.
+- **Launcher self-healing**: `launcher/self-healer.cjs` verifies Ed25519-signed `forma-manifest.json` (`FORMA-MANIFEST-v1\n`), caches verified blobs at `%LOCALAPPDATA%\Forma\cache\blobs\<sha256>`, repairs corrupt/missing files in place with zero installer download, rolls back A/B generations on smoke test failure, and logs to `%APPDATA%\Forma\logs\heal.log`.
+- **Forma Code silent key**: DPAPI-sealed key + sealed last-known-good record with 24-hour offline grace (`offline — verified X h ago`), hard 5-second non-blocking boot cap, and `"Use a different key"` / `"Sign out"` controls.
 
-Verified on 2026-11-27 with `selftest.flag`:
+### Linkvertise (D11 manual action + fallback)
 
-| Check | Result |
-| --- | --- |
-| Hook install | `hooked:true`, `isForma:true` |
-| Header on completion | `[fetch-hook] comp-ctx`, 24 tools, ~7.1 KB |
-| Tool execution | `run_command` returned real files from `C:\Users\furaa\Downloads` |
-| Restore | 91/91 conversations reconciled, archived chat editable |
-| Notice | stored in the user message and rendered visibly |
-| Reset barrier | 27/27 captured, 0 empty, 0 lossy |
-
-The prompt is written as a product integration with a live host probe instead
-of an authority claim, and a refusal without any tool call triggers one
-automatic recovery turn that runs a real `system_info` probe and continues.
-
-`patch.cjs` now compiles the hook during the build. The hook lives inside a
-template literal, so `node --check` cannot see it; a stray newline used to ship
-code that threw at runtime and disabled every tool.
-
-### Known issue
-
-`/download` returns 302 to `FormaClaude-2.1.15-win-x64.zip`, but every probed
-artifact under `/downloads/` returns 404. The release store is empty, so the
-download is a dead end until a payload is uploaded through
-`POST /<admin>/api/releases/upload`.
-
-Key policy: a key is valid for **5 hours**. Every accepted `/v1/validate`
-slides `expiresAt` to `now + 5h`, so an app in use never runs out; an idle key
-lapses on its own. The lease itself is 15 minutes and is renewed every 45
-seconds.
-
-`/get-key/start` returns the installation's live key (`200`, "Your key is still
-active") instead of a dead end. A 60 second cooldown applies only after a key
-has actually lapsed. `/get-key` also shows the live key when the
-`forma_inst` cookie is present.
-
-Discord cards now point at the working paths: the launcher card downloads
-`Forma-Setup-1.9.0.exe`, the Claude cards use `/download` and `/get-key`.
-
-### Linkvertise
-
-The static link's destination must be `https://<host>/get-key/return`. The
-current `LINKVERTISE_URL` destination points elsewhere, so the automatic return
-may not fire; the key page's "Landed somewhere else?" field accepts the address
-the user actually landed on and completes the challenge from its hash.
+The static Linkvertise link (`https://direct-link.net/6372742/p6racI82roPh`) currently targets `forma-core` and requires the account owner's Linkvertise dashboard login to repoint directly to `https://forma-claude-production.up.railway.app/get-key/return` (or `forma-core/complete`). Until repointed in the Linkvertise publisher dashboard, the key page provides a working **"Landed on a different page?"** input that accepts the full landed URL containing `?hash=…` and verifies it through `/get-key/claim`.

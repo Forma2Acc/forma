@@ -1,0 +1,16 @@
+.data
+.keys
+client
+installer
+tools
+releases
+*.log
+ANALYSIS.md
+INTEGRATION.md
+PROMPT-FOR-NEXT-AI.md
+.env
+.env.*
+!.env.example
+dist
+build
+launcher
